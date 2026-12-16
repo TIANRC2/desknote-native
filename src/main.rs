@@ -4,6 +4,7 @@ mod clipboard;
 mod document;
 mod overview;
 mod settings;
+mod tray;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

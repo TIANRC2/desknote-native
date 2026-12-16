@@ -111,11 +111,14 @@ pub struct DesknoteApp {
     settings_open: bool,
     settings_save_dir: String,
     settings_error: Option<String>,
+    settings_close_background: bool,
     focus_pending: bool,
+    is_root: bool,
+    quit_requested: bool,
 }
 
 impl DesknoteApp {
-    fn new_window(_ctx: &egui::Context, initial: Option<PathBuf>) -> Self {
+    fn new_window(_ctx: &egui::Context, initial: Option<PathBuf>, is_root: bool) -> Self {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let doc = NoteDoc::empty();
@@ -145,7 +148,10 @@ impl DesknoteApp {
             settings_open: false,
             settings_save_dir: String::new(),
             settings_error: None,
+            settings_close_background: true,
             focus_pending: false,
+            is_root,
+            quit_requested: false,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -163,6 +169,21 @@ impl DesknoteApp {
 
     pub fn note_path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    fn request_quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    fn request_overview(&mut self) {
+        self.open_overview_request = true;
+    }
+
+    fn hide_on_close(&self) -> bool {
+        self.is_root
+            && !self.quit_requested
+            && settings::close_background()
+            && crate::tray::is_ready()
     }
 
     fn recompute_dirty(&mut self) {
@@ -876,6 +897,7 @@ impl DesknoteApp {
                     .map(|dir| dir.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.settings_error = None;
+                self.settings_close_background = settings::close_background();
                 self.settings_open = true;
             }
             Action::New => {
@@ -942,6 +964,23 @@ impl DesknoteApp {
                     clear = true;
                 }
             });
+            ui.add_space(12.0);
+            ui.label(RichText::new("关闭主窗口时").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.settings_close_background, "后台运行（托盘）")
+                    .clicked()
+                {
+                    self.settings_close_background = true;
+                }
+                if ui
+                    .selectable_label(!self.settings_close_background, "退出程序")
+                    .clicked()
+                {
+                    self.settings_close_background = false;
+                }
+            });
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!("附件缓存目录：{}", cache_dir.display()))
@@ -972,10 +1011,17 @@ impl DesknoteApp {
         }
         if save {
             let value = self.settings_save_dir.trim().to_string();
-            match settings::set(
+            let behavior = if self.settings_close_background {
+                "background"
+            } else {
+                "quit"
+            };
+            let result = settings::set(
                 "desknote.saveDir",
                 (!value.is_empty()).then_some(value.as_str()),
-            ) {
+            )
+            .and_then(|()| settings::set("desknote.closeBehavior", Some(behavior)));
+            match result {
                 Ok(()) => {
                     self.settings_open = false;
                     self.settings_error = None;
@@ -1020,9 +1066,17 @@ impl DesknoteApp {
                     }
                     Pending::Close => {
                         self.dirty = false;
-                        self.force_close = true;
-                        self.should_close = true;
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        if self.hide_on_close() {
+                            self.doc = NoteDoc::from_html(&self.saved_html.clone());
+                            self.editor.document_replaced();
+                            self.editor.select(self.doc.caret_at_start());
+                            self.textures.clear();
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                        } else {
+                            self.force_close = true;
+                            self.should_close = true;
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        }
                     }
                 }
             }
@@ -1038,6 +1092,9 @@ impl DesknoteApp {
                 ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
                 self.viewer = None;
                 self.confirm = Some(Pending::Close);
+            } else if self.hide_on_close() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+                ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
             } else {
                 self.should_close = true;
             }
@@ -1220,6 +1277,9 @@ pub struct NativeApp {
     overview: Option<(egui::ViewportId, egui::ViewportBuilder, Overview)>,
     focus_overview: bool,
     next_window: u64,
+    tray: Option<crate::tray::AppTray>,
+    tray_init: bool,
+    pending_tray_spawn: bool,
 }
 
 impl NativeApp {
@@ -1233,7 +1293,7 @@ impl NativeApp {
         ctx.set_style_of(egui::Theme::Light, style);
 
         let initial = std::env::args_os().nth(1).map(PathBuf::from);
-        let root = DesknoteApp::new_window(ctx, initial);
+        let root = DesknoteApp::new_window(ctx, initial, true);
         Self {
             windows: vec![(
                 egui::ViewportId::ROOT,
@@ -1243,6 +1303,9 @@ impl NativeApp {
             overview: None,
             focus_overview: false,
             next_window: 1,
+            tray: None,
+            tray_init: false,
+            pending_tray_spawn: false,
         }
     }
 
@@ -1256,7 +1319,7 @@ impl NativeApp {
             .with_min_inner_size([640.0, 480.0])
             .with_title("Desknote")
             .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
-        let mut window = DesknoteApp::new_window(ctx, initial);
+        let mut window = DesknoteApp::new_window(ctx, initial, false);
         window.focus_pending = true;
         self.windows.push((id, builder, window));
     }
@@ -1272,6 +1335,44 @@ impl NativeApp {
             }
         }
         self.spawn_window(ctx, Some(path));
+    }
+
+    fn ensure_tray(&mut self, ctx: &egui::Context) {
+        if self.tray_init {
+            return;
+        }
+        self.tray_init = true;
+        match crate::tray::AppTray::create(ctx) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(error) => eprintln!("tray init failed: {error}"),
+        }
+    }
+
+    fn show_root(ctx: &egui::Context) {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn process_tray(&mut self, ctx: &egui::Context) {
+        for command in crate::tray::take_commands() {
+            match command {
+                crate::tray::TrayCommand::Show => Self::show_root(ctx),
+                crate::tray::TrayCommand::NewWindow => {
+                    Self::show_root(ctx);
+                    self.pending_tray_spawn = true;
+                }
+                crate::tray::TrayCommand::Overview => {
+                    Self::show_root(ctx);
+                    self.windows[0].2.request_overview();
+                }
+                crate::tray::TrayCommand::Quit => {
+                    Self::show_root(ctx);
+                    self.windows[0].2.request_quit();
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+                }
+            }
+        }
     }
 
     fn show_overview(&mut self, ctx: &egui::Context) {
@@ -1302,9 +1403,16 @@ impl NativeApp {
 }
 
 impl eframe::App for NativeApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_tray(ctx);
+        self.process_tray(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let mut spawn = 0usize;
+        self.ensure_tray(&ctx);
+        let mut spawn = usize::from(self.pending_tray_spawn);
+        self.pending_tray_spawn = false;
         let mut remove = Vec::new();
 
         self.windows[0].2.ui_window(ui);

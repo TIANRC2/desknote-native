@@ -58,6 +58,13 @@ fn apply(
     }
 }
 
+pub fn close_background() -> bool {
+    load()
+        .get("desknote.closeBehavior")
+        .and_then(|value| value.as_str())
+        .is_none_or(|value| value != "quit")
+}
+
 pub fn save_dir() -> Option<PathBuf> {
     let dir = load()
         .get("desknote.saveDir")?
