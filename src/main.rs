@@ -1,5 +1,6 @@
 mod app;
 mod attachments;
+mod autoadd;
 mod clipboard;
 mod document;
 mod history;

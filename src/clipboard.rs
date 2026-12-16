@@ -5,6 +5,8 @@ use std::fs;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -13,8 +15,8 @@ use egui_richedit::Clipboard;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -25,6 +27,17 @@ use crate::document::{Cell, Media, parse_html};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+
+static IO: Mutex<()> = Mutex::new(());
+static WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn io_lock() -> std::sync::MutexGuard<'static, ()> {
+    IO.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) fn written_sequence() -> u32 {
+    WRITTEN_SEQ.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipFile {
@@ -65,8 +78,8 @@ fn collect_media(html: &str) -> (Vec<String>, Vec<ClipFile>) {
     for paragraph in parse_html(html) {
         for cell in paragraph.cells {
             match cell {
-                Cell::Media(Media::Image { src, .. }) => images.push(src),
-                Cell::Media(Media::File { file, name, .. }) => {
+                Cell::Media(Media::Image { src, .. }, _) => images.push(src),
+                Cell::Media(Media::File { file, name, .. }, _) => {
                     files.push(ClipFile { name, file })
                 }
                 Cell::Text(..) => {}
@@ -126,6 +139,7 @@ fn write_formats(
     image_paths: &[Option<PathBuf>],
     file_paths: &[PathBuf],
 ) -> Result<(), String> {
+    let _guard = io_lock();
     let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
     let paths: Vec<PathBuf> = image_paths
         .iter()
@@ -152,6 +166,9 @@ fn write_formats(
             Ok(())
         })();
         let _ = CloseClipboard();
+        if result.is_ok() {
+            WRITTEN_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
+        }
         result
     }
 }
@@ -340,6 +357,7 @@ fn build_html_payload(fragment: &str) -> String {
 }
 
 fn read_html() -> Option<String> {
+    let _guard = io_lock();
     let format = register_format("HTML Format").ok()?;
     unsafe {
         open_clipboard().ok()?;

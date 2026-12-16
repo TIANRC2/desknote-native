@@ -394,10 +394,10 @@ fn preview_text(html: &str) -> String {
         let mut line = String::new();
         for cell in paragraph.cells {
             match cell {
-                Cell::Text('\n', _) => line.push(' '),
-                Cell::Text(c, _) => line.push(c),
-                Cell::Media(Media::Image { .. }) => line.push_str("[图片]"),
-                Cell::Media(Media::File { name, .. }) => {
+                Cell::Text('\n', _, _) => line.push(' '),
+                Cell::Text(c, _, _) => line.push(c),
+                Cell::Media(Media::Image { .. }, _) => line.push_str("[图片]"),
+                Cell::Media(Media::File { name, .. }, _) => {
                     line.push_str("[附件] ");
                     line.push_str(&name);
                 }

@@ -67,8 +67,23 @@ pub enum Media {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
-    Text(char, Marks),
-    Media(Media),
+    Text(char, Marks, Option<u64>),
+    Media(Media, Option<u64>),
+}
+
+impl Cell {
+    pub fn auto_id(&self) -> Option<u64> {
+        match self {
+            Cell::Text(_, _, auto) | Cell::Media(_, auto) => *auto,
+        }
+    }
+
+    fn without_auto(&self) -> Self {
+        match self {
+            Cell::Text(ch, marks, _) => Cell::Text(*ch, *marks, None),
+            Cell::Media(media, _) => Cell::Media(media.clone(), None),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -81,15 +96,15 @@ impl Paragraph {
         self.cells
             .iter()
             .map(|cell| match cell {
-                Cell::Text(c, _) => *c,
-                Cell::Media(_) => '\u{FFFC}',
+                Cell::Text(c, _, _) => *c,
+                Cell::Media(_, _) => '\u{FFFC}',
             })
             .collect()
     }
 
     fn push_text(&mut self, text: &str, marks: Marks) {
         self.cells
-            .extend(text.chars().map(|c| Cell::Text(c, marks)));
+            .extend(text.chars().map(|c| Cell::Text(c, marks, None)));
     }
 
     fn len(&self) -> usize {
@@ -101,7 +116,7 @@ impl Paragraph {
             return Marks::default();
         }
         match self.cells.get(offset - 1) {
-            Some(Cell::Text(_, marks)) => *marks,
+            Some(Cell::Text(_, marks, _)) => *marks,
             _ => Marks::default(),
         }
     }
@@ -214,6 +229,110 @@ impl NoteDoc {
         Selection::caret(Position::new(0, 0))
     }
 
+    pub fn append_auto_text(&mut self, id: u64, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let mut cells = Vec::new();
+        for (index, line) in text.split('\n').enumerate() {
+            if index > 0 {
+                cells.push(Cell::Text('\n', Marks::default(), Some(id)));
+            }
+            for ch in line.chars() {
+                cells.push(Cell::Text(ch, Marks::default(), Some(id)));
+            }
+        }
+        if cells.is_empty() {
+            return false;
+        }
+        self.snapshot();
+        let empty_last = self
+            .paragraphs
+            .last()
+            .is_some_and(|paragraph| paragraph.cells.is_empty());
+        if empty_last {
+            self.paragraphs
+                .last_mut()
+                .unwrap()
+                .cells
+                .extend(cells);
+        } else {
+            self.paragraphs.push(Paragraph { cells });
+        }
+        true
+    }
+
+    pub fn append_auto_image(&mut self, id: u64, media: Media) -> bool {
+        self.snapshot();
+        let continue_row = self.paragraphs.last().is_some_and(|paragraph| {
+            paragraph.cells.is_empty()
+                || matches!(
+                    paragraph.cells.last(),
+                    Some(Cell::Media(Media::Image { .. }, _))
+                )
+        });
+        let cell = Cell::Media(media, Some(id));
+        if continue_row {
+            self.paragraphs.last_mut().unwrap().cells.push(cell);
+        } else {
+            self.paragraphs.push(Paragraph { cells: vec![cell] });
+        }
+        true
+    }
+
+    pub fn append_auto_media(&mut self, id: u64, items: Vec<Media>) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let cells: Vec<Cell> = items
+            .into_iter()
+            .map(|media| Cell::Media(media, Some(id)))
+            .collect();
+        self.snapshot();
+        let empty_last = self
+            .paragraphs
+            .last()
+            .is_some_and(|paragraph| paragraph.cells.is_empty());
+        if empty_last {
+            self.paragraphs.last_mut().unwrap().cells.extend(cells);
+        } else {
+            self.paragraphs.push(Paragraph { cells });
+        }
+        true
+    }
+
+    pub fn remove_auto(&mut self, id: u64) -> bool {
+        let present = self
+            .paragraphs
+            .iter()
+            .any(|paragraph| paragraph.cells.iter().any(|cell| cell.auto_id() == Some(id)));
+        if !present {
+            return false;
+        }
+        self.snapshot();
+        let mut emptied = Vec::new();
+        for paragraph in &mut self.paragraphs {
+            let had_auto = paragraph
+                .cells
+                .iter()
+                .any(|cell| cell.auto_id() == Some(id));
+            if had_auto {
+                paragraph.cells.retain(|cell| cell.auto_id() != Some(id));
+                emptied.push(paragraph.cells.is_empty());
+            } else {
+                emptied.push(false);
+            }
+        }
+        if self.paragraphs.len() > 1 {
+            for (index, &empty) in emptied.iter().enumerate().rev() {
+                if empty && self.paragraphs.len() > 1 {
+                    self.paragraphs.remove(index);
+                }
+            }
+        }
+        true
+    }
+
     fn replace_cells(
         &mut self,
         from: &Position<usize>,
@@ -257,7 +376,7 @@ impl NoteDoc {
         for (p, range) in spans {
             let mut line = String::new();
             for cell in &self.paragraphs[p].cells[range] {
-                if let Cell::Text(c, _) = cell {
+                if let Cell::Text(c, _, _) = cell {
                     line.push(*c);
                 }
             }
@@ -306,7 +425,7 @@ impl NoteDoc {
             (selection.focus.clone(), selection.anchor.clone())
         };
         let _ = (anchor, focus);
-        self.replace_cells(&start, &end, vec![Cell::Media(media)], true)
+        self.replace_cells(&start, &end, vec![Cell::Media(media, None)], true)
     }
 }
 
@@ -347,7 +466,7 @@ impl Model for NoteDoc {
         for (p, range) in spans {
             let para = &self.paragraphs[p];
             for cell in &para.cells[range] {
-                if let Cell::Text(_, marks) = cell {
+                if let Cell::Text(_, marks, _) = cell {
                     let value = marks.get(mark);
                     if !seen {
                         seen = true;
@@ -366,7 +485,10 @@ impl Model for NoteDoc {
         let mut out = Vec::with_capacity(spans.len());
         for (p, range) in spans {
             out.push(Paragraph {
-                cells: self.paragraphs[p].cells[range].to_vec(),
+                cells: self.paragraphs[p].cells[range]
+                    .iter()
+                    .map(Cell::without_auto)
+                    .collect(),
             });
         }
         Some(Fragment::new(out))
@@ -429,7 +551,7 @@ impl Model for NoteDoc {
                     }
                     first.marks_before(from.offset)
                 };
-                let inserted: Vec<Cell> = text.chars().map(|c| Cell::Text(c, marks)).collect();
+                let inserted: Vec<Cell> = text.chars().map(|c| Cell::Text(c, marks, None)).collect();
                 self.replace_cells(&from, &to, inserted, new_step)
             }
             Edit::Split { at } => {
@@ -461,7 +583,7 @@ impl Model for NoteDoc {
                 }
                 for (p, range) in spans {
                     for cell in &mut self.paragraphs[p].cells[range] {
-                        if let Cell::Text(_, marks) = cell {
+                        if let Cell::Text(_, marks, _) = cell {
                             marks.set(mark, on);
                         }
                     }
@@ -714,7 +836,7 @@ pub fn parse_html(html: &str) -> Vec<Paragraph> {
         match name.as_str() {
             "br" => {
                 let marks = marks_now(bold, italic, underline, strike);
-                ensure(&mut current).cells.push(Cell::Text('\n', marks));
+                ensure(&mut current).cells.push(Cell::Text('\n', marks, None));
             }
             "img" => {
                 let src = attrs.get("src").cloned().unwrap_or_default();
@@ -722,10 +844,13 @@ pub fn parse_html(html: &str) -> Vec<Paragraph> {
                 if !src.is_empty() {
                     ensure(&mut current)
                         .cells
-                        .push(Cell::Media(Media::Image {
-                            src: normalize_src(&src),
-                            alt,
-                        }));
+                        .push(Cell::Media(
+                            Media::Image {
+                                src: normalize_src(&src),
+                                alt,
+                            },
+                            None,
+                        ));
                 }
             }
             "span" => {
@@ -741,12 +866,15 @@ pub fn parse_html(html: &str) -> Vec<Paragraph> {
                         .get("data-size")
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
-                    ensure(&mut current).cells.push(Cell::Media(Media::File {
-                        file,
-                        name,
-                        mime,
-                        size,
-                    }));
+                    ensure(&mut current).cells.push(Cell::Media(
+                        Media::File {
+                            file,
+                            name,
+                            mime,
+                            size,
+                        },
+                        None,
+                    ));
                     skip_span = 1;
                 }
             }
@@ -868,16 +996,16 @@ pub fn serialize_html(paragraphs: &[Paragraph]) -> String {
         let mut i = 0;
         while i < para.cells.len() {
             match &para.cells[i] {
-                Cell::Media(media) => {
+                Cell::Media(media, _) => {
                     out.push_str(&media_html(media));
                     i += 1;
                 }
-                Cell::Text(_, marks) => {
+                Cell::Text(_, marks, _) => {
                     let marks = *marks;
                     let mut run = String::new();
                     while i < para.cells.len() {
                         match &para.cells[i] {
-                            Cell::Text(c, m) if *m == marks => {
+                            Cell::Text(c, m, _) if *m == marks => {
                                 run.push(*c);
                                 i += 1;
                             }
@@ -996,6 +1124,37 @@ mod tests {
         );
         assert!(doc.undo());
         assert_eq!(doc.to_html(), "<p>ab<strong>cd</strong></p>");
+    }
+
+    #[test]
+    fn auto_added_cells_follow_append_and_remove_rules() {
+        let mut doc = NoteDoc::empty();
+        assert!(doc.append_auto_text(7, "第一行\n第二行"));
+        assert_eq!(doc.to_html(), "<p>第一行<br>第二行</p>");
+        assert!(doc.append_auto_text(8, "下一条"));
+        assert_eq!(doc.to_html(), "<p>第一行<br>第二行</p><p>下一条</p>");
+        assert!(doc.remove_auto(7));
+        assert_eq!(doc.to_html(), "<p>下一条</p>");
+
+        let mut doc = NoteDoc::empty();
+        let image = Media::Image {
+            src: "attachment://0123456789abcdef".to_string(),
+            alt: String::new(),
+        };
+        assert!(doc.append_auto_image(1, image.clone()));
+        assert!(doc.append_auto_image(1, image));
+        assert_eq!(
+            doc.to_html(),
+            "<p><img src=\"attachment://0123456789abcdef\"><img src=\"attachment://0123456789abcdef\"></p>"
+        );
+        // 自动添加的 ID 不随复制带走
+        let frag = doc.fragment(&Position::new(0, 0), &Position::new(0, 2)).unwrap();
+        assert_eq!(
+            doc.html(&frag).as_deref(),
+            Some("<p><img src=\"attachment://0123456789abcdef\"><img src=\"attachment://0123456789abcdef\"></p>")
+        );
+        assert!(doc.remove_auto(1));
+        assert_eq!(doc.to_html(), "<p></p>");
     }
 
     #[test]

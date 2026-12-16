@@ -113,6 +113,9 @@ pub struct DesknoteApp {
     settings_save_dir: String,
     settings_error: Option<String>,
     settings_close_background: bool,
+    settings_auto_image: bool,
+    settings_auto_text: bool,
+    settings_auto_file: bool,
     focus_pending: bool,
     is_root: bool,
     quit_requested: bool,
@@ -150,6 +153,9 @@ impl DesknoteApp {
             settings_save_dir: String::new(),
             settings_error: None,
             settings_close_background: true,
+            settings_auto_image: true,
+            settings_auto_text: true,
+            settings_auto_file: true,
             focus_pending: false,
             is_root,
             quit_requested: false,
@@ -170,6 +176,45 @@ impl DesknoteApp {
 
     pub fn note_path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn apply_auto_add(&mut self, id: u64, content: crate::autoadd::AutoContent) {
+        let added = match content {
+            crate::autoadd::AutoContent::Text(text) => self.doc.append_auto_text(id, &text),
+            crate::autoadd::AutoContent::Image(src) => self.doc.append_auto_image(
+                id,
+                Media::Image {
+                    src,
+                    alt: String::new(),
+                },
+            ),
+            crate::autoadd::AutoContent::Media(items) => self.doc.append_auto_media(id, items),
+        };
+        if added {
+            self.restore_after_doc_change();
+            self.changed = true;
+        }
+    }
+
+    pub fn apply_auto_consume(&mut self, id: u64) {
+        if self.doc.remove_auto(id) {
+            self.restore_after_doc_change();
+            self.changed = true;
+        }
+    }
+
+    fn restore_after_doc_change(&mut self) {
+        let selection = self.editor.selection().cloned();
+        self.editor.document_replaced();
+        if let Some(sel) = selection {
+            let anchor = self.doc.clamp(&sel.anchor);
+            let focus = self.doc.clamp(&sel.focus);
+            self.editor.select(Selection { anchor, focus });
+        }
     }
 
     fn request_quit(&mut self) {
@@ -442,7 +487,7 @@ impl DesknoteApp {
                 continue;
             };
             for cell in cells {
-                if let Cell::Media(Media::Image { src, alt }) = cell {
+                if let Cell::Media(Media::Image { src, alt }, _) = cell {
                     out.push((src.clone(), alt.clone()));
                 }
             }
@@ -661,7 +706,7 @@ impl DesknoteApp {
         let mut i = 0;
         while i < cells.len() {
             match &cells[i] {
-                Cell::Media(media) => {
+                Cell::Media(media, _) => {
                     media_cells.push((i, media.clone()));
                     match media {
                         Media::Image { .. } => job.atom(
@@ -677,12 +722,12 @@ impl DesknoteApp {
                     }
                     i += 1;
                 }
-                Cell::Text(_, marks) => {
+                Cell::Text(_, marks, _) => {
                     let marks = *marks;
                     let mut run = String::new();
                     while i < cells.len() {
                         match &cells[i] {
-                            Cell::Text(c, m) if *m == marks => {
+                            Cell::Text(c, m, _) if *m == marks => {
                                 run.push(*c);
                                 i += 1;
                             }
@@ -939,6 +984,10 @@ impl DesknoteApp {
                     .unwrap_or_default();
                 self.settings_error = None;
                 self.settings_close_background = settings::close_background();
+                let (image, text, file) = crate::autoadd::load_flags();
+                self.settings_auto_image = image;
+                self.settings_auto_text = text;
+                self.settings_auto_file = file;
                 self.settings_open = true;
             }
             Action::New => {
@@ -1022,6 +1071,14 @@ impl DesknoteApp {
                     self.settings_close_background = false;
                 }
             });
+            ui.add_space(12.0);
+            ui.label(RichText::new("自动添加到最近便笺").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings_auto_image, "截图");
+                ui.checkbox(&mut self.settings_auto_text, "文字");
+                ui.checkbox(&mut self.settings_auto_file, "文件");
+            });
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!("附件缓存目录：{}", cache_dir.display()))
@@ -1061,9 +1118,28 @@ impl DesknoteApp {
                 "desknote.saveDir",
                 (!value.is_empty()).then_some(value.as_str()),
             )
-            .and_then(|()| settings::set("desknote.closeBehavior", Some(behavior)));
+            .and_then(|()| settings::set("desknote.closeBehavior", Some(behavior)))
+            .and_then(|()| {
+                settings::set(
+                    "desknote.autoAddImage",
+                    Some(if self.settings_auto_image { "on" } else { "off" }),
+                )
+            })
+            .and_then(|()| {
+                settings::set(
+                    "desknote.autoAddText",
+                    Some(if self.settings_auto_text { "on" } else { "off" }),
+                )
+            })
+            .and_then(|()| {
+                settings::set(
+                    "desknote.autoAddFile",
+                    Some(if self.settings_auto_file { "on" } else { "off" }),
+                )
+            });
             match result {
                 Ok(()) => {
+                    crate::autoadd::reload_settings();
                     self.settings_open = false;
                     self.settings_error = None;
                     self.message = Some("设置已保存".to_string());
@@ -1329,6 +1405,7 @@ pub struct NativeApp {
     tray: Option<crate::tray::AppTray>,
     tray_init: bool,
     hotkeys_started: bool,
+    autoadd_started: bool,
     pending_tray_spawn: bool,
     panel: crate::panel::ClipboardPanel,
     last_foreign: Option<(isize, u32)>,
@@ -1346,6 +1423,7 @@ impl NativeApp {
 
         let initial = std::env::args_os().nth(1).map(PathBuf::from);
         let root = DesknoteApp::new_window(ctx, initial, true);
+        crate::autoadd::set_target(root.instance_id());
         let panel = crate::panel::ClipboardPanel::new();
         ctx.show_viewport_deferred(
             crate::panel::viewport_id(),
@@ -1364,6 +1442,7 @@ impl NativeApp {
             tray: None,
             tray_init: false,
             hotkeys_started: false,
+            autoadd_started: false,
             pending_tray_spawn: false,
             panel,
             last_foreign: None,
@@ -1382,6 +1461,7 @@ impl NativeApp {
             .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
         let mut window = DesknoteApp::new_window(ctx, initial, false);
         window.focus_pending = true;
+        crate::autoadd::set_target(window.instance_id());
         self.windows.push((id, builder, window));
     }
 
@@ -1475,6 +1555,42 @@ impl NativeApp {
         }
     }
 
+    fn process_auto_add(&mut self, ctx: &egui::Context) {
+        let events = crate::autoadd::take_events();
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                crate::autoadd::AutoAddEvent::Add {
+                    target,
+                    id,
+                    content,
+                } => {
+                    if let Some((_, _, window)) = self
+                        .windows
+                        .iter_mut()
+                        .find(|(_, _, window)| window.instance_id() == target)
+                    {
+                        window.apply_auto_add(id, content);
+                    } else if let Some((_, _, root)) = self.windows.first_mut() {
+                        root.apply_auto_add(id, content);
+                    }
+                }
+                crate::autoadd::AutoAddEvent::Consume { target, id } => {
+                    if let Some((_, _, window)) = self
+                        .windows
+                        .iter_mut()
+                        .find(|(_, _, window)| window.instance_id() == target)
+                    {
+                        window.apply_auto_consume(id);
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn show_overview(&mut self, ctx: &egui::Context) {
         let Some((id, builder, mut overview)) = self.overview.take() else {
             return;
@@ -1509,8 +1625,13 @@ impl eframe::App for NativeApp {
             self.hotkeys_started = true;
             crate::hotkeys::start(ctx.clone());
         }
+        if !self.autoadd_started {
+            self.autoadd_started = true;
+            crate::autoadd::start(ctx.clone());
+        }
         self.process_tray(ctx);
         self.process_hotkeys(ctx);
+        self.process_auto_add(ctx);
         if let Some((hwnd, pid, _)) = crate::hotkeys::foreground_window() {
             if pid != std::process::id() && pid != 0 {
                 self.last_foreign = Some((hwnd, pid));
@@ -1589,8 +1710,12 @@ impl eframe::App for NativeApp {
                 remove.push(index);
             }
         }
+        let root_id = self.windows[0].2.instance_id();
         for index in remove.into_iter().rev() {
-            self.windows.remove(index);
+            let (_, _, window) = self.windows.remove(index);
+            if crate::autoadd::target() == window.instance_id() {
+                crate::autoadd::set_target(root_id);
+            }
         }
         for _ in 0..spawn {
             self.spawn_window(&ctx, None);
