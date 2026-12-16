@@ -18,6 +18,8 @@ use crate::attachments::{
     media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
 };
 use crate::document::{Cell, Marks, Media, NoteDoc};
+use crate::overview::{Overview, OverviewAction};
+use crate::settings;
 
 const UNTITLED: &str = "无标题便笺";
 const TEXT_SIZE: f32 = 16.0;
@@ -36,6 +38,8 @@ enum Action {
     New,
     NewWindow,
     Open,
+    OpenOverview,
+    OpenSettings,
     Save,
     Undo,
     Redo,
@@ -101,8 +105,13 @@ pub struct DesknoteApp {
     textures: HashMap<String, Option<TextureHandle>>,
     viewer: Option<ViewerState>,
     new_window_request: bool,
+    open_overview_request: bool,
     should_close: bool,
     instance_id: u64,
+    settings_open: bool,
+    settings_save_dir: String,
+    settings_error: Option<String>,
+    focus_pending: bool,
 }
 
 impl DesknoteApp {
@@ -130,8 +139,13 @@ impl DesknoteApp {
             textures: HashMap::new(),
             viewer: None,
             new_window_request: false,
+            open_overview_request: false,
             should_close: false,
             instance_id,
+            settings_open: false,
+            settings_save_dir: String::new(),
+            settings_error: None,
+            focus_pending: false,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -141,6 +155,14 @@ impl DesknoteApp {
 
     fn take_new_window_request(&mut self) -> bool {
         std::mem::take(&mut self.new_window_request)
+    }
+
+    fn take_open_overview_request(&mut self) -> bool {
+        std::mem::take(&mut self.open_overview_request)
+    }
+
+    pub fn note_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn recompute_dirty(&mut self) {
@@ -846,6 +868,16 @@ impl DesknoteApp {
             Action::NewWindow => {
                 self.new_window_request = true;
             }
+            Action::OpenOverview => {
+                self.open_overview_request = true;
+            }
+            Action::OpenSettings => {
+                self.settings_save_dir = crate::settings::save_dir()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.settings_error = None;
+                self.settings_open = true;
+            }
             Action::New => {
                 if self.dirty {
                     self.confirm = Some(Pending::New);
@@ -880,6 +912,82 @@ impl DesknoteApp {
             }
         }
         ui.ctx().request_repaint();
+    }
+
+    fn show_settings(&mut self, ui: &Ui) {
+        if !self.settings_open {
+            return;
+        }
+        let cache_dir = self.store.cache_dir().to_path_buf();
+        let mut pick = false;
+        let mut clear = false;
+        let mut save = false;
+        let mut close = false;
+        egui::Modal::new(Id::unique(("settings", self.instance_id))).show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            ui.heading("设置");
+            ui.add_space(8.0);
+            ui.label(RichText::new("新便笺默认保存目录").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.settings_save_dir)
+                        .desired_width(300.0)
+                        .hint_text("未设置，保存时弹出选择框"),
+                );
+                if ui.button("选择…").clicked() {
+                    pick = true;
+                }
+                if ui.button("清空").clicked() {
+                    clear = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("附件缓存目录：{}", cache_dir.display()))
+                    .small()
+                    .weak(),
+            );
+            if let Some(error) = &self.settings_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).color(Color32::from_rgb(196, 50, 43)).small());
+            }
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("取消").clicked() {
+                    close = true;
+                }
+                if ui.button("保存").clicked() {
+                    save = true;
+                }
+            });
+        });
+        if pick {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.settings_save_dir = dir.to_string_lossy().into_owned();
+            }
+        }
+        if clear {
+            self.settings_save_dir.clear();
+        }
+        if save {
+            let value = self.settings_save_dir.trim().to_string();
+            match settings::set(
+                "desknote.saveDir",
+                (!value.is_empty()).then_some(value.as_str()),
+            ) {
+                Ok(()) => {
+                    self.settings_open = false;
+                    self.settings_error = None;
+                    self.message = Some("设置已保存".to_string());
+                }
+                Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+            }
+        }
+        if close {
+            self.settings_open = false;
+            self.settings_error = None;
+        }
     }
 
     fn show_confirm(&mut self, ui: &Ui) {
@@ -942,6 +1050,15 @@ impl DesknoteApp {
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
         ui.input_mut(|input| {
+            let shift = Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            };
+            // 更具体的组合键先匹配，否则 Ctrl+Shift+O 会被 Ctrl+O 吃掉
+            if input.consume_key(shift, Key::O) {
+                actions.push(Action::OpenOverview);
+            }
             if input.consume_key(Modifiers::COMMAND, Key::S) {
                 actions.push(Action::Save);
             }
@@ -952,11 +1069,6 @@ impl DesknoteApp {
                 actions.push(Action::NewWindow);
             }
             if editor_focused {
-                let shift = Modifiers {
-                    command: true,
-                    shift: true,
-                    ..Default::default()
-                };
                 if input.consume_key(shift, Key::Z)
                     || input.consume_key(Modifiers::COMMAND, Key::Y)
                 {
@@ -973,7 +1085,7 @@ impl DesknoteApp {
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let title_response = ui.add(
                     TextEdit::singleline(&mut self.title)
                         .frame(egui::Frame::NONE)
@@ -1028,6 +1140,13 @@ impl DesknoteApp {
                 }
                 if ui.button("重做").clicked() {
                     actions.push(Action::Redo);
+                }
+                ui.separator();
+                if ui.button("全部便笺").clicked() {
+                    actions.push(Action::OpenOverview);
+                }
+                if ui.button("设置").clicked() {
+                    actions.push(Action::OpenSettings);
                 }
             });
             ui.add_space(4.0);
@@ -1088,6 +1207,7 @@ impl DesknoteApp {
         for action in actions {
             self.run_action(ui, action);
         }
+        self.show_settings(ui);
         self.show_confirm(ui);
         if self.viewer.is_some() {
             self.show_viewer(ui);
@@ -1097,6 +1217,8 @@ impl DesknoteApp {
 
 pub struct NativeApp {
     windows: Vec<(egui::ViewportId, egui::ViewportBuilder, DesknoteApp)>,
+    overview: Option<(egui::ViewportId, egui::ViewportBuilder, Overview)>,
+    focus_overview: bool,
     next_window: u64,
 }
 
@@ -1118,11 +1240,13 @@ impl NativeApp {
                 egui::ViewportBuilder::default(),
                 root,
             )],
+            overview: None,
+            focus_overview: false,
             next_window: 1,
         }
     }
 
-    fn spawn_window(&mut self, ctx: &egui::Context) {
+    fn spawn_window(&mut self, ctx: &egui::Context, initial: Option<PathBuf>) {
         let n = self.next_window;
         self.next_window += 1;
         let id = egui::ViewportId::from_hash_of(("note-window", n));
@@ -1132,8 +1256,48 @@ impl NativeApp {
             .with_min_inner_size([640.0, 480.0])
             .with_title("Desknote")
             .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
-        let window = DesknoteApp::new_window(ctx, None);
+        let mut window = DesknoteApp::new_window(ctx, initial);
+        window.focus_pending = true;
         self.windows.push((id, builder, window));
+    }
+
+    fn open_note_window(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let target = path.to_string_lossy().to_lowercase();
+        for (id, _, window) in &self.windows {
+            if let Some(existing) = window.note_path() {
+                if existing.to_string_lossy().to_lowercase() == target {
+                    ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
+                    return;
+                }
+            }
+        }
+        self.spawn_window(ctx, Some(path));
+    }
+
+    fn show_overview(&mut self, ctx: &egui::Context) {
+        let Some((id, builder, mut overview)) = self.overview.take() else {
+            return;
+        };
+        let mut closed = false;
+        let actions = ctx.show_viewport_immediate(id, builder.clone(), |ui, _| {
+            let actions = overview.ui(ui);
+            if overview.should_close() {
+                closed = true;
+            }
+            actions
+        });
+        if !closed {
+            self.overview = Some((id, builder, overview));
+        }
+        if self.focus_overview {
+            self.focus_overview = false;
+            ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+        }
+        for action in actions {
+            match action {
+                OverviewAction::OpenNote(path) => self.open_note_window(ctx, path),
+            }
+        }
     }
 }
 
@@ -1147,14 +1311,32 @@ impl eframe::App for NativeApp {
         if self.windows[0].2.take_new_window_request() {
             spawn += 1;
         }
+        if self.windows[0].2.take_open_overview_request() {
+            if let Some((id, _, _)) = &self.overview {
+                ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
+            } else {
+                let id = egui::ViewportId::from_hash_of("overview-window");
+                let builder = egui::ViewportBuilder::default()
+                    .with_inner_size([900.0, 640.0])
+                    .with_min_inner_size([520.0, 360.0])
+                    .with_title("全部便笺");
+                self.overview = Some((id, builder, Overview::new()));
+                self.focus_overview = true;
+            }
+        }
 
         for index in 1..self.windows.len() {
             let id = self.windows[index].0;
             let builder = self.windows[index].1.clone();
             let mut closed = false;
+            let focus = self.windows[index].2.focus_pending;
             let window = &mut self.windows[index].2;
+            window.focus_pending = false;
             ctx.show_viewport_immediate(id, builder, |ui, _| {
                 window.ui_window(ui);
+                if focus {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+                }
                 if window.should_close {
                     closed = true;
                 }
@@ -1170,8 +1352,9 @@ impl eframe::App for NativeApp {
             self.windows.remove(index);
         }
         for _ in 0..spawn {
-            self.spawn_window(&ctx);
+            self.spawn_window(&ctx, None);
         }
+        self.show_overview(&ctx);
     }
 }
 
@@ -1319,14 +1502,7 @@ fn map_font(path: &str) -> Option<FontData> {
 }
 
 fn load_save_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let path = PathBuf::from(base)
-        .join("com.desknote.app")
-        .join("settings.json");
-    let bytes = fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let dir = value.get("desknote.saveDir")?.as_str()?.trim();
-    (!dir.is_empty()).then(|| PathBuf::from(dir))
+    settings::save_dir()
 }
 
 fn safe_note_name(title: &str) -> String {

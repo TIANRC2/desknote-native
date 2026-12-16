@@ -2,6 +2,8 @@ mod app;
 mod attachments;
 mod clipboard;
 mod document;
+mod overview;
+mod settings;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

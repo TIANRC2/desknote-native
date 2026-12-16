@@ -27,13 +27,9 @@ pub struct AttachmentStore {
 impl AttachmentStore {
     pub fn load() -> Self {
         let base = app_data_dir();
-        let settings = base
-            .as_ref()
-            .and_then(|dir| fs::read(dir.join("settings.json")).ok())
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let settings = crate::settings::load();
         let configured = settings
-            .as_ref()
-            .and_then(|s| s.get("desknote.cacheDir"))
+            .get("desknote.cacheDir")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -83,6 +79,10 @@ impl AttachmentStore {
             index_path,
             notes,
         }
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     pub fn resolve_key(&self, key: &str) -> Option<PathBuf> {
