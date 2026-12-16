@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ const FILE_ATOM_FONT: f32 = 28.0;
 #[derive(Clone, Copy)]
 enum Action {
     New,
+    NewWindow,
     Open,
     Save,
     Undo,
@@ -98,21 +100,19 @@ pub struct DesknoteApp {
     store: AttachmentStore,
     textures: HashMap<String, Option<TextureHandle>>,
     viewer: Option<ViewerState>,
+    new_window_request: bool,
+    should_close: bool,
+    instance_id: u64,
 }
 
 impl DesknoteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_fonts(&cc.egui_ctx);
-        let ctx = &cc.egui_ctx;
-        ctx.set_visuals(egui::Visuals::light());
-        let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        ctx.set_style_of(egui::Theme::Light, style);
-
+    fn new_window(_ctx: &egui::Context, initial: Option<PathBuf>) -> Self {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let doc = NoteDoc::empty();
         let saved_html = doc.to_html();
-        let mut editor = RichEdit::new(Id::unique("note-editor"));
+        let mut editor: RichEdit<usize> = RichEdit::new(Id::unique(("note-editor", instance_id)))
+            .with_clipboard(&crate::clipboard::SYSTEM_CLIPBOARD);
         editor.select(doc.caret_at_start());
         let mut app = Self {
             doc,
@@ -129,14 +129,18 @@ impl DesknoteApp {
             store: AttachmentStore::load(),
             textures: HashMap::new(),
             viewer: None,
+            new_window_request: false,
+            should_close: false,
+            instance_id,
         };
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            if path.is_file() {
-                app.load_note_path(&path);
-            }
+        if let Some(path) = initial.filter(|path| path.is_file()) {
+            app.load_note_path(&path);
         }
         app
+    }
+
+    fn take_new_window_request(&mut self) -> bool {
+        std::mem::take(&mut self.new_window_request)
     }
 
     fn recompute_dirty(&mut self) {
@@ -454,7 +458,7 @@ impl DesknoteApp {
 
         let mut prev_clicked = false;
         let mut next_clicked = false;
-        egui::Area::new(Id::unique("image-viewer"))
+        egui::Area::new(Id::unique(("image-viewer", self.instance_id)))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(&ctx, |ui| {
@@ -464,7 +468,7 @@ impl DesknoteApp {
                 painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(238));
                 let response = ui.interact(
                     screen,
-                    Id::unique("viewer-canvas"),
+                    Id::unique(("viewer-canvas", self.instance_id)),
                     Sense::click_and_drag(),
                 );
                 if response.dragged() {
@@ -839,6 +843,9 @@ impl DesknoteApp {
 
     fn run_action(&mut self, ui: &Ui, action: Action) {
         match action {
+            Action::NewWindow => {
+                self.new_window_request = true;
+            }
             Action::New => {
                 if self.dirty {
                     self.confirm = Some(Pending::New);
@@ -880,7 +887,7 @@ impl DesknoteApp {
             return;
         };
         let mut choice: Option<bool> = None;
-        egui::Modal::new(Id::unique("unsaved-confirm")).show(ui.ctx(), |ui| {
+        egui::Modal::new(Id::unique(("unsaved-confirm", self.instance_id))).show(ui.ctx(), |ui| {
             ui.set_width(300.0);
             ui.heading("有未保存的修改");
             ui.add_space(6.0);
@@ -906,6 +913,7 @@ impl DesknoteApp {
                     Pending::Close => {
                         self.dirty = false;
                         self.force_close = true;
+                        self.should_close = true;
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
@@ -914,27 +922,21 @@ impl DesknoteApp {
     }
 }
 
-impl eframe::App for DesknoteApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if self.viewer.is_some() {
-            if ui.ctx().input(|i| i.viewport().close_requested())
-                && self.dirty
-                && !self.force_close
-            {
+impl DesknoteApp {
+    fn ui_window(&mut self, ui: &mut Ui) {
+        let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
+        if close_requested {
+            if self.dirty && !self.force_close {
                 ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
                 self.viewer = None;
                 self.confirm = Some(Pending::Close);
             } else {
-                self.show_viewer(ui);
-                return;
+                self.should_close = true;
             }
         }
-        if ui.ctx().input(|i| i.viewport().close_requested())
-            && self.dirty
-            && !self.force_close
-        {
-            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm = Some(Pending::Close);
+        if self.viewer.is_some() {
+            self.show_viewer(ui);
+            return;
         }
 
         let mut actions: Vec<Action> = Vec::new();
@@ -947,7 +949,7 @@ impl eframe::App for DesknoteApp {
                 actions.push(Action::Open);
             }
             if input.consume_key(Modifiers::COMMAND, Key::N) {
-                actions.push(Action::New);
+                actions.push(Action::NewWindow);
             }
             if editor_focused {
                 let shift = Modifiers {
@@ -984,6 +986,9 @@ impl eframe::App for DesknoteApp {
                 ui.separator();
                 if ui.button("新建").clicked() {
                     actions.push(Action::New);
+                }
+                if ui.button("新窗口").clicked() {
+                    actions.push(Action::NewWindow);
                 }
                 if ui.button("打开").clicked() {
                     actions.push(Action::Open);
@@ -1086,6 +1091,86 @@ impl eframe::App for DesknoteApp {
         self.show_confirm(ui);
         if self.viewer.is_some() {
             self.show_viewer(ui);
+        }
+    }
+}
+
+pub struct NativeApp {
+    windows: Vec<(egui::ViewportId, egui::ViewportBuilder, DesknoteApp)>,
+    next_window: u64,
+}
+
+impl NativeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let ctx = &cc.egui_ctx;
+        ctx.set_visuals(egui::Visuals::light());
+        let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        ctx.set_style_of(egui::Theme::Light, style);
+
+        let initial = std::env::args_os().nth(1).map(PathBuf::from);
+        let root = DesknoteApp::new_window(ctx, initial);
+        Self {
+            windows: vec![(
+                egui::ViewportId::ROOT,
+                egui::ViewportBuilder::default(),
+                root,
+            )],
+            next_window: 1,
+        }
+    }
+
+    fn spawn_window(&mut self, ctx: &egui::Context) {
+        let n = self.next_window;
+        self.next_window += 1;
+        let id = egui::ViewportId::from_hash_of(("note-window", n));
+        let offset = 24.0 * (self.windows.len() as f32 - 1.0).min(8.0);
+        let builder = egui::ViewportBuilder::default()
+            .with_inner_size([1040.0, 860.0])
+            .with_min_inner_size([640.0, 480.0])
+            .with_title("Desknote")
+            .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
+        let window = DesknoteApp::new_window(ctx, None);
+        self.windows.push((id, builder, window));
+    }
+}
+
+impl eframe::App for NativeApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let mut spawn = 0usize;
+        let mut remove = Vec::new();
+
+        self.windows[0].2.ui_window(ui);
+        if self.windows[0].2.take_new_window_request() {
+            spawn += 1;
+        }
+
+        for index in 1..self.windows.len() {
+            let id = self.windows[index].0;
+            let builder = self.windows[index].1.clone();
+            let mut closed = false;
+            let window = &mut self.windows[index].2;
+            ctx.show_viewport_immediate(id, builder, |ui, _| {
+                window.ui_window(ui);
+                if window.should_close {
+                    closed = true;
+                }
+            });
+            if window.take_new_window_request() {
+                spawn += 1;
+            }
+            if closed {
+                remove.push(index);
+            }
+        }
+        for index in remove.into_iter().rev() {
+            self.windows.remove(index);
+        }
+        for _ in 0..spawn {
+            self.spawn_window(&ctx);
         }
     }
 }

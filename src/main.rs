@@ -1,5 +1,6 @@
 mod app;
 mod attachments;
+mod clipboard;
 mod document;
 
 fn main() -> eframe::Result {
@@ -14,6 +15,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Desknote",
         options,
-        Box::new(|cc| Ok(Box::new(app::DesknoteApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::NativeApp::new(cc)))),
     )
 }
