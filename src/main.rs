@@ -5,6 +5,7 @@ mod document;
 mod history;
 mod hotkeys;
 mod overview;
+mod panel;
 mod settings;
 mod tray;
 

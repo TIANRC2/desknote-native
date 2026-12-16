@@ -18,16 +18,19 @@ use crate::settings;
 
 const COPY_ID: i32 = 0x0D5C;
 const PASTE_ID: i32 = 0x0D5D;
+const OPEN_ID: i32 = 0x0D5E;
 const SHOW_ID: i32 = 0x0D5F;
 
 pub const DEFAULT_COPY: &str = "Ctrl+Alt+Shift+C";
 pub const DEFAULT_PASTE: &str = "Ctrl+Alt+Shift+V";
+pub const DEFAULT_OPEN: &str = "Ctrl+Alt+Shift+B";
 pub const DEFAULT_SHOW: &str = "Ctrl+Alt+Shift+N";
 
 #[derive(Clone, Copy, Debug)]
 pub enum HotkeyCommand {
     Copy,
     Paste,
+    Open,
     Show,
 }
 
@@ -63,14 +66,20 @@ fn setting(key: &str, default: &str) -> String {
         .to_string()
 }
 
+pub fn copy_hotkey() -> String {
+    setting("desknote.hotkey.copy", DEFAULT_COPY)
+}
+
 pub fn start(ctx: eframe::egui::Context) {
     let copy = setting("desknote.hotkey.copy", DEFAULT_COPY);
     let paste = setting("desknote.hotkey.paste", DEFAULT_PASTE);
+    let open = setting("desknote.hotkey.open", DEFAULT_OPEN);
     let show = setting("desknote.hotkey.show", DEFAULT_SHOW);
     std::thread::spawn(move || unsafe {
         let ids = [
             (COPY_ID, parse_hotkey(&copy), "复制", copy.as_str()),
             (PASTE_ID, parse_hotkey(&paste), "粘贴", paste.as_str()),
+            (OPEN_ID, parse_hotkey(&open), "打开剪贴栏", open.as_str()),
             (SHOW_ID, parse_hotkey(&show), "显示便笺", show.as_str()),
         ];
         for (id, parsed, label, text) in ids {
@@ -91,6 +100,7 @@ pub fn start(ctx: eframe::egui::Context) {
             let command = match msg.wParam.0 as i32 {
                 COPY_ID => Some(HotkeyCommand::Copy),
                 PASTE_ID => Some(HotkeyCommand::Paste),
+                OPEN_ID => Some(HotkeyCommand::Open),
                 SHOW_ID => Some(HotkeyCommand::Show),
                 _ => None,
             };
@@ -165,16 +175,20 @@ fn key_code(name: &str) -> Option<u32> {
     })
 }
 
-pub fn foreground_pid() -> u32 {
+pub fn foreground_window() -> Option<(isize, u32, u32)> {
     unsafe {
         let window = GetForegroundWindow();
         if window.0.is_null() {
-            return 0;
+            return None;
         }
         let mut pid = 0u32;
-        GetWindowThreadProcessId(window, Some(&mut pid as *mut u32));
-        pid
+        let thread = GetWindowThreadProcessId(window, Some(&mut pid as *mut u32));
+        (pid != 0).then_some((window.0 as isize, pid, thread))
     }
+}
+
+pub fn foreground_pid() -> u32 {
+    foreground_window().map(|(_, pid, _)| pid).unwrap_or(0)
 }
 
 pub fn wait_modifiers_released() -> bool {

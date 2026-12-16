@@ -2,10 +2,10 @@
 
 use std::sync::{LazyLock, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::attachments::AttachmentStore;
-use crate::clipboard::{ClipFile, clip_dir, write_clipboard_in};
+use crate::clipboard::{ClipFile, clip_dir, write_clipboard, write_clipboard_in};
 use crate::hotkeys;
 
 const LIMIT: usize = 5;
@@ -19,6 +19,7 @@ pub struct HistoryEntry {
     pub preview: String,
     pub images: Vec<String>,
     pub files: Vec<ClipFile>,
+    pub at: u64,
 }
 
 static HISTORY: LazyLock<Mutex<Vec<HistoryEntry>>> = LazyLock::new(Default::default);
@@ -47,6 +48,10 @@ pub fn remember(html: &str, text: &str, images: &[String], files: &[ClipFile]) {
         preview,
         images: images.to_vec(),
         files: files.to_vec(),
+        at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
     };
     let mut list = HISTORY.lock().unwrap();
     list.retain(|item| {
@@ -65,6 +70,10 @@ pub fn latest() -> Option<HistoryEntry> {
 
 pub fn entries() -> Vec<HistoryEntry> {
     HISTORY.lock().unwrap().clone()
+}
+
+pub fn clear() {
+    HISTORY.lock().unwrap().clear();
 }
 
 pub fn request_self_paste(entry: HistoryEntry) {
@@ -88,6 +97,42 @@ pub fn deliver_to_foreground() -> Result<(), String> {
         request_self_paste(entry);
         return Ok(());
     }
+    deliver_entry_to_pid(&entry, target)
+}
+
+pub fn deliver_entry_to_target(
+    entry: &HistoryEntry,
+    target: Option<(isize, u32)>,
+) -> Result<(), String> {
+    let Some((hwnd, pid)) = target else {
+        return fallback_clipboard(entry);
+    };
+    if pid == std::process::id() {
+        request_self_paste(entry.clone());
+        return Ok(());
+    }
+    if hotkeys::foreground_pid() != pid {
+        unsafe {
+            let window = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
+        }
+        sleep(Duration::from_millis(140));
+    }
+    if hotkeys::foreground_pid() != pid {
+        return fallback_clipboard(entry);
+    }
+    match deliver_entry_to_pid(entry, pid) {
+        Ok(()) => Ok(()),
+        Err(_) => fallback_clipboard(entry),
+    }
+}
+
+fn fallback_clipboard(entry: &HistoryEntry) -> Result<(), String> {
+    let store = AttachmentStore::load();
+    write_clipboard(&store, &entry.html, &entry.text, &entry.images, &entry.files)
+}
+
+fn deliver_entry_to_pid(entry: &HistoryEntry, target: u32) -> Result<(), String> {
     if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
@@ -99,7 +144,7 @@ pub fn deliver_to_foreground() -> Result<(), String> {
             return Err("粘贴已取消".to_string());
         }
         let store = AttachmentStore::load();
-        let steps = build_steps(&entry);
+        let steps = build_steps(entry);
         for (index, (html, text, images, files)) in steps.iter().enumerate() {
             if index > 0 {
                 sleep(STEP_GAP);
@@ -187,6 +232,7 @@ mod tests {
             preview: "hi".to_string(),
             images: vec!["attachment://0123456789abcdef".to_string()],
             files: vec![],
+            at: 0,
         };
         let steps = build_steps(&entry);
         assert_eq!(steps.len(), 2);

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1329,6 +1330,8 @@ pub struct NativeApp {
     tray_init: bool,
     hotkeys_started: bool,
     pending_tray_spawn: bool,
+    panel: crate::panel::ClipboardPanel,
+    last_foreign: Option<(isize, u32)>,
 }
 
 impl NativeApp {
@@ -1343,6 +1346,12 @@ impl NativeApp {
 
         let initial = std::env::args_os().nth(1).map(PathBuf::from);
         let root = DesknoteApp::new_window(ctx, initial, true);
+        let panel = crate::panel::ClipboardPanel::new();
+        ctx.show_viewport_deferred(
+            crate::panel::viewport_id(),
+            crate::panel::builder(false),
+            |ui, _| crate::panel::deferred_ui(ui),
+        );
         Self {
             windows: vec![(
                 egui::ViewportId::ROOT,
@@ -1356,6 +1365,8 @@ impl NativeApp {
             tray_init: false,
             hotkeys_started: false,
             pending_tray_spawn: false,
+            panel,
+            last_foreign: None,
         }
     }
 
@@ -1398,26 +1409,41 @@ impl NativeApp {
         }
     }
 
-    fn show_root(ctx: &egui::Context) {
+    fn show_root(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
         ctx.request_repaint();
     }
 
+    fn toggle_panel(&mut self, ctx: &egui::Context) {
+        if self.panel.shown {
+            self.panel.hide(ctx);
+            return;
+        }
+        let own = std::process::id();
+        let fg = crate::hotkeys::foreground_window();
+        let target = match fg {
+            Some((hwnd, pid, _)) if pid != own => Some((hwnd, pid)),
+            _ => self.last_foreign,
+        };
+        let (anchor_pid, thread) = fg.map(|(_, pid, thread)| (pid, thread)).unwrap_or((0, 0));
+        self.panel.show(ctx, target, anchor_pid, thread);
+    }
+
     fn process_tray(&mut self, ctx: &egui::Context) {
         for command in crate::tray::take_commands() {
             match command {
-                crate::tray::TrayCommand::Show => Self::show_root(ctx),
+                crate::tray::TrayCommand::Show => self.show_root(ctx),
                 crate::tray::TrayCommand::NewWindow => {
-                    Self::show_root(ctx);
+                    self.show_root(ctx);
                     self.pending_tray_spawn = true;
                 }
                 crate::tray::TrayCommand::Overview => {
-                    Self::show_root(ctx);
+                    self.show_root(ctx);
                     self.windows[0].2.request_overview();
                 }
                 crate::tray::TrayCommand::Quit => {
-                    Self::show_root(ctx);
+                    self.show_root(ctx);
                     self.windows[0].2.request_quit();
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
                 }
@@ -1428,7 +1454,8 @@ impl NativeApp {
     fn process_hotkeys(&mut self, ctx: &egui::Context) {
         for command in crate::hotkeys::take_commands() {
             match command {
-                crate::hotkeys::HotkeyCommand::Show => Self::show_root(ctx),
+                crate::hotkeys::HotkeyCommand::Show => self.show_root(ctx),
+                crate::hotkeys::HotkeyCommand::Open => self.toggle_panel(ctx),
                 crate::hotkeys::HotkeyCommand::Copy => ctx.request_repaint(),
                 crate::hotkeys::HotkeyCommand::Paste => {
                     if crate::hotkeys::foreground_pid() == std::process::id() {
@@ -1484,6 +1511,34 @@ impl eframe::App for NativeApp {
         }
         self.process_tray(ctx);
         self.process_hotkeys(ctx);
+        if let Some((hwnd, pid, _)) = crate::hotkeys::foreground_window() {
+            if pid != std::process::id() && pid != 0 {
+                self.last_foreign = Some((hwnd, pid));
+            }
+        }
+        if self.panel.shown {
+            self.panel.poll_dismiss(ctx);
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        for action in crate::panel::take_actions() {
+            match action {
+                crate::panel::PanelAction::Hide => self.panel.hide(ctx),
+                crate::panel::PanelAction::Paste(index) => {
+                    let target = self.panel.target;
+                    let entry = crate::history::entries().get(index).cloned();
+                    self.panel.hide(ctx);
+                    if let Some(entry) = entry {
+                        std::thread::spawn(move || {
+                            if let Err(error) =
+                                crate::history::deliver_entry_to_target(&entry, target)
+                            {
+                                eprintln!("panel paste failed: {error}");
+                            }
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1541,6 +1596,11 @@ impl eframe::App for NativeApp {
             self.spawn_window(&ctx, None);
         }
         self.show_overview(&ctx);
+        ctx.show_viewport_deferred(
+            crate::panel::viewport_id(),
+            crate::panel::builder(self.panel.shown),
+            |ui, _| crate::panel::deferred_ui(ui),
+        );
         // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
         if crate::hotkeys::copy_requested() {
             let _ = crate::hotkeys::take_copy();
