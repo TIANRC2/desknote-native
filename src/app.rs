@@ -13,7 +13,9 @@ use eframe::egui::{
 };
 use egui_richedit::{Laid, Mark, ParagraphJob, RichEdit, Selection};
 
-use crate::attachments::{media_from_color_image, media_from_path, AttachmentStore};
+use crate::attachments::{
+    media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
+};
 use crate::document::{Cell, Marks, Media, NoteDoc};
 
 const UNTITLED: &str = "无标题便笺";
@@ -45,6 +47,42 @@ enum Pending {
     Close,
 }
 
+struct ViewerState {
+    sources: Vec<(String, String)>,
+    index: usize,
+    texture: Option<TextureHandle>,
+    failed: bool,
+    zoom: f32,
+    pan: egui::Vec2,
+}
+
+impl ViewerState {
+    fn new(sources: Vec<(String, String)>, index: usize) -> Self {
+        Self {
+            sources,
+            index,
+            texture: None,
+            failed: false,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.texture = None;
+        self.failed = false;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaMenuAction {
+    Open,
+    Reveal,
+    CopyPath,
+}
+
 pub struct DesknoteApp {
     doc: NoteDoc,
     editor: RichEdit<usize>,
@@ -59,6 +97,7 @@ pub struct DesknoteApp {
     changed: bool,
     store: AttachmentStore,
     textures: HashMap<String, Option<TextureHandle>>,
+    viewer: Option<ViewerState>,
 }
 
 impl DesknoteApp {
@@ -89,6 +128,7 @@ impl DesknoteApp {
             changed: false,
             store: AttachmentStore::load(),
             textures: HashMap::new(),
+            viewer: None,
         };
         if let Some(arg) = std::env::args_os().nth(1) {
             let path = PathBuf::from(arg);
@@ -145,6 +185,9 @@ impl DesknoteApp {
                 self.saved_title = self.title.clone();
                 self.dirty = false;
                 self.message = None;
+                if let Err(error) = self.store.sync_note(path, &self.saved_html.clone()) {
+                    self.message = Some(format!("附件索引更新失败：{error}"));
+                }
                 self.editor.document_replaced();
                 self.editor.select(self.doc.caret_at_start());
             }
@@ -217,6 +260,7 @@ impl DesknoteApp {
                 let _ = fs::remove_file(&old);
             }
         }
+        let index_error = self.store.sync_note(new_path, content).err();
         self.path = Some(new_path.to_path_buf());
         self.title = new_path
             .file_stem()
@@ -225,7 +269,10 @@ impl DesknoteApp {
         self.saved_html = content.to_string();
         self.saved_title = self.title.clone();
         self.dirty = false;
-        self.message = Some("已保存".to_string());
+        self.message = Some(match index_error {
+            Some(error) => format!("已保存（附件索引更新失败：{error}）"),
+            None => "已保存".to_string(),
+        });
         true
     }
 
@@ -311,6 +358,244 @@ impl DesknoteApp {
         self.textures.get(src).cloned().flatten()
     }
 
+    fn media_path(&self, media: &Media) -> Option<PathBuf> {
+        match media {
+            Media::Image { src, .. } => self.store.resolve(src),
+            Media::File { file, .. } => self.store.resolve_key(file),
+        }
+    }
+
+    fn open_media_file(&mut self, media: &Media) {
+        match self.media_path(media) {
+            Some(path) => {
+                if let Err(error) = open_path(&path) {
+                    self.message = Some(error);
+                }
+            }
+            None => self.message = Some("找不到附件文件".to_string()),
+        }
+    }
+
+    fn reveal_media(&mut self, media: &Media) {
+        match self.media_path(media) {
+            Some(path) => {
+                if let Err(error) = reveal_path(&path) {
+                    self.message = Some(error);
+                }
+            }
+            None => self.message = Some("找不到附件文件".to_string()),
+        }
+    }
+
+    fn collect_image_sources(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for p in 0..self.doc.paragraph_count() {
+            let Some(cells) = self.doc.paragraph_cells(p) else {
+                continue;
+            };
+            for cell in cells {
+                if let Cell::Media(Media::Image { src, alt }) = cell {
+                    out.push((src.clone(), alt.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn open_viewer_for(&mut self, src: &str) {
+        let sources = self.collect_image_sources();
+        if sources.is_empty() {
+            return;
+        }
+        let index = sources
+            .iter()
+            .position(|(candidate, _)| candidate == src)
+            .unwrap_or(0);
+        self.viewer = Some(ViewerState::new(sources, index));
+    }
+
+    fn show_viewer(&mut self, ui: &mut Ui) {
+        let Some(mut viewer) = self.viewer.take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let (esc, prev, next) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::default(), Key::Escape),
+                input.consume_key(Modifiers::default(), Key::ArrowLeft),
+                input.consume_key(Modifiers::default(), Key::ArrowRight),
+            )
+        });
+        let mut close = esc;
+        if prev && viewer.index > 0 {
+            viewer.index -= 1;
+            viewer.reset();
+        }
+        if next && viewer.index + 1 < viewer.sources.len() {
+            viewer.index += 1;
+            viewer.reset();
+        }
+        if viewer.texture.is_none() && !viewer.failed {
+            let src = viewer.sources[viewer.index].0.clone();
+            let max_side = ctx.input(|input| input.max_texture_side).min(4096) as u32;
+            match self.store.load_full(&src, max_side) {
+                Some((image, size)) => {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                    viewer.texture = Some(ctx.load_texture(
+                        format!("viewer-{}", viewer.index),
+                        color,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                None => viewer.failed = true,
+            }
+        }
+
+        let mut prev_clicked = false;
+        let mut next_clicked = false;
+        egui::Area::new(Id::unique("image-viewer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+                let painter = ui.painter().clone();
+                painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(238));
+                let response = ui.interact(
+                    screen,
+                    Id::unique("viewer-canvas"),
+                    Sense::click_and_drag(),
+                );
+                if response.dragged() {
+                    viewer.pan += response.drag_delta();
+                }
+                if response.double_clicked() {
+                    viewer.zoom = 1.0;
+                    viewer.pan = egui::Vec2::ZERO;
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+                    if scroll != 0.0 {
+                        viewer.zoom = (viewer.zoom * (1.0 + scroll * 0.0015)).clamp(0.2, 16.0);
+                    }
+                    ui.ctx().set_cursor_icon(if response.dragged() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+                let content_area = Rect::from_min_max(
+                    screen.min + egui::vec2(0.0, 44.0),
+                    screen.max - egui::vec2(0.0, 28.0),
+                );
+                if let Some(texture) = &viewer.texture {
+                    let [tw, th] = texture.size();
+                    if tw > 0 && th > 0 {
+                        let fit = (content_area.width() / tw as f32)
+                            .min(content_area.height() / th as f32)
+                            .min(1.0);
+                        let scale = fit * viewer.zoom;
+                        let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
+                        let rect = Rect::from_center_size(content_area.center() + viewer.pan, size);
+                        painter.image(
+                            texture.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                } else if viewer.failed {
+                    painter.text(
+                        content_area.center(),
+                        Align2::CENTER_CENTER,
+                        "图片无法加载",
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+                } else {
+                    painter.text(
+                        content_area.center(),
+                        Align2::CENTER_CENTER,
+                        "正在加载…",
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+                }
+                painter.text(
+                    screen.min + egui::vec2(16.0, 16.0),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "{} / {}   {:.0}%",
+                        viewer.index + 1,
+                        viewer.sources.len(),
+                        viewer.zoom * 100.0
+                    ),
+                    FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+                painter.text(
+                    Pos2::new(screen.center().x, screen.max.y - 12.0),
+                    Align2::CENTER_BOTTOM,
+                    "滚轮缩放 · 拖动平移 · ← / → 切换 · Esc 关闭",
+                    FontId::proportional(13.0),
+                    Color32::from_white_alpha(190),
+                );
+                let button_fill = Color32::from_black_alpha(110);
+                let top = screen.min.y + 10.0;
+                if ui
+                    .put(
+                        Rect::from_min_size(
+                            Pos2::new(screen.min.x + 220.0, top),
+                            egui::vec2(64.0, 28.0),
+                        ),
+                        egui::Button::new(RichText::new("上一张").color(Color32::WHITE))
+                            .fill(button_fill),
+                    )
+                    .clicked()
+                {
+                    prev_clicked = true;
+                }
+                if ui
+                    .put(
+                        Rect::from_min_size(
+                            Pos2::new(screen.min.x + 290.0, top),
+                            egui::vec2(64.0, 28.0),
+                        ),
+                        egui::Button::new(RichText::new("下一张").color(Color32::WHITE))
+                            .fill(button_fill),
+                    )
+                    .clicked()
+                {
+                    next_clicked = true;
+                }
+                if ui
+                    .put(
+                        Rect::from_min_size(
+                            Pos2::new(screen.max.x - 76.0, top),
+                            egui::vec2(64.0, 28.0),
+                        ),
+                        egui::Button::new(RichText::new("关闭").color(Color32::WHITE))
+                            .fill(button_fill),
+                    )
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        if prev_clicked && viewer.index > 0 {
+            viewer.index -= 1;
+            viewer.reset();
+        }
+        if next_clicked && viewer.index + 1 < viewer.sources.len() {
+            viewer.index += 1;
+            viewer.reset();
+        }
+        if !close {
+            self.viewer = Some(viewer);
+        }
+    }
+
     fn draw_paragraph(&mut self, ui: &mut Ui, index: usize, width: f32, ink: Color32) {
         let cells: Vec<Cell> = self
             .doc
@@ -387,6 +672,50 @@ impl DesknoteApp {
         let selection = self.editor.selection().cloned();
         for (atom_rect, media, offset) in atom_rects {
             self.paint_media(ui, atom_rect, &media, index, offset, selection.as_ref());
+            let media_response = ui
+                .interact(
+                    atom_rect,
+                    ui.scope_id().with(("media", index, offset)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if media_response.clicked() {
+                match &media {
+                    Media::Image { src, .. } => self.open_viewer_for(src),
+                    Media::File { .. } => self.open_media_file(&media),
+                }
+            }
+            let mut menu_action: Option<MediaMenuAction> = None;
+            media_response.context_menu(|ui| {
+                if ui.button("打开").clicked() {
+                    menu_action = Some(MediaMenuAction::Open);
+                    ui.close();
+                }
+                if ui.button("在资源管理器中显示").clicked() {
+                    menu_action = Some(MediaMenuAction::Reveal);
+                    ui.close();
+                }
+                if matches!(media, Media::File { .. }) && ui.button("复制路径").clicked() {
+                    menu_action = Some(MediaMenuAction::CopyPath);
+                    ui.close();
+                }
+            });
+            if let Some(action) = menu_action {
+                match action {
+                    MediaMenuAction::Open => match &media {
+                        Media::Image { src, .. } => self.open_viewer_for(src),
+                        Media::File { .. } => self.open_media_file(&media),
+                    },
+                    MediaMenuAction::Reveal => self.reveal_media(&media),
+                    MediaMenuAction::CopyPath => match self.media_path(&media) {
+                        Some(path) => {
+                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                            self.message = Some("已复制路径".to_string());
+                        }
+                        None => self.message = Some("找不到附件文件".to_string()),
+                    },
+                }
+            }
         }
     }
 
@@ -587,6 +916,19 @@ impl DesknoteApp {
 
 impl eframe::App for DesknoteApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.viewer.is_some() {
+            if ui.ctx().input(|i| i.viewport().close_requested())
+                && self.dirty
+                && !self.force_close
+            {
+                ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+                self.viewer = None;
+                self.confirm = Some(Pending::Close);
+            } else {
+                self.show_viewer(ui);
+                return;
+            }
+        }
         if ui.ctx().input(|i| i.viewport().close_requested())
             && self.dirty
             && !self.force_close
@@ -742,6 +1084,9 @@ impl eframe::App for DesknoteApp {
             self.run_action(ui, action);
         }
         self.show_confirm(ui);
+        if self.viewer.is_some() {
+            self.show_viewer(ui);
+        }
     }
 }
 

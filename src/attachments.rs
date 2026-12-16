@@ -3,19 +3,25 @@
 //! the configured cache directory); `attachments.json` maps `link-*` keys to
 //! original file paths.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use windows::core::{HSTRING, w};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const REF_PREFIX: &str = "attachment://";
+const LINK_PREFIX: &str = "link-";
 
 pub struct AttachmentStore {
     cache_dir: PathBuf,
     links: HashMap<String, PathBuf>,
+    index_path: PathBuf,
+    notes: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 impl AttachmentStore {
@@ -34,10 +40,16 @@ impl AttachmentStore {
             .map(PathBuf::from);
         let cache_dir = configured
             .unwrap_or_else(|| base.clone().unwrap_or_default().join("files"));
-        let links = base
+        let index_path = base
+            .as_ref()
+            .map(|dir| dir.join("attachments.json"))
+            .unwrap_or_default();
+        let index = base
             .as_ref()
             .and_then(|dir| fs::read(dir.join("attachments.json")).ok())
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let links = index
+            .as_ref()
             .and_then(|value| value.get("links").cloned())
             .and_then(|links| links.as_object().cloned())
             .map(|map| {
@@ -46,12 +58,35 @@ impl AttachmentStore {
                     .collect()
             })
             .unwrap_or_default();
-        Self { cache_dir, links }
+        let notes = index
+            .as_ref()
+            .and_then(|value| value.get("notes").cloned())
+            .and_then(|notes| notes.as_object().cloned())
+            .map(|map| {
+                map.into_iter()
+                    .filter_map(|(note, refs)| {
+                        let refs = refs.as_object()?;
+                        let counts = refs
+                            .iter()
+                            .filter_map(|(key, count)| {
+                                Some((key.clone(), count.as_u64()? as u32))
+                            })
+                            .collect();
+                        Some((note, counts))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            cache_dir,
+            links,
+            index_path,
+            notes,
+        }
     }
 
-    pub fn resolve(&self, src: &str) -> Option<PathBuf> {
-        let key = src.strip_prefix(REF_PREFIX)?;
-        if !valid_key_text(key) {
+    pub fn resolve_key(&self, key: &str) -> Option<PathBuf> {
+        if !is_reference_key(key) {
             return None;
         }
         if let Some(path) = self.links.get(key) {
@@ -59,6 +94,63 @@ impl AttachmentStore {
         }
         let path = self.cache_dir.join(key);
         path.is_file().then_some(path)
+    }
+
+    pub fn resolve(&self, src: &str) -> Option<PathBuf> {
+        self.resolve_key(src.strip_prefix(REF_PREFIX)?)
+    }
+
+    /// Record which attachments a saved note references, in the same index the
+    /// Tauri version reads and cleans up against.
+    pub fn sync_note(&mut self, note_path: &Path, html: &str) -> Result<(), String> {
+        let key = note_path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let refs = count_refs(html);
+        if self.notes.get(&key) == Some(&refs) {
+            return Ok(());
+        }
+        if refs.is_empty() {
+            self.notes.remove(&key);
+        } else {
+            self.notes.insert(key, refs);
+        }
+        self.save_index()
+    }
+
+    fn save_index(&self) -> Result<(), String> {
+        let notes: serde_json::Map<String, serde_json::Value> = self
+            .notes
+            .iter()
+            .map(|(note, refs)| {
+                let refs: serde_json::Map<String, serde_json::Value> = refs
+                    .iter()
+                    .map(|(key, count)| (key.clone(), serde_json::Value::from(*count)))
+                    .collect();
+                (note.clone(), serde_json::Value::Object(refs))
+            })
+            .collect();
+        let mut root = serde_json::Map::new();
+        root.insert("notes".to_string(), serde_json::Value::Object(notes));
+        if !self.links.is_empty() {
+            let links: serde_json::Map<String, serde_json::Value> = self
+                .links
+                .iter()
+                .map(|(key, path)| {
+                    (
+                        key.clone(),
+                        serde_json::Value::String(path.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            root.insert("links".to_string(), serde_json::Value::Object(links));
+        }
+        if let Some(parent) = self.index_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(root))
+            .map_err(|e| e.to_string())?;
+        let temp = self.index_path.with_extension("json.tmp");
+        fs::write(&temp, bytes).map_err(|e| e.to_string())?;
+        fs::rename(&temp, &self.index_path).map_err(|e| e.to_string())
     }
 
     pub fn read_source(&self, src: &str) -> Result<Vec<u8>, String> {
@@ -93,6 +185,19 @@ impl AttachmentStore {
         };
         let size = [thumb.width() as usize, thumb.height() as usize];
         Some((thumb, size))
+    }
+
+    pub fn load_full(&self, src: &str, max_dim: u32) -> Option<(image::RgbaImage, [usize; 2])> {
+        let bytes = self.read_source(src).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?;
+        let scaled = if image.width() > max_dim || image.height() > max_dim {
+            image.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            image
+        };
+        let rgba = scaled.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        Some((rgba, size))
     }
 
     /// Store bytes by content hash, sharing blobs with the existing cache format.
@@ -200,6 +305,65 @@ pub fn media_from_color_image(
     })
 }
 
+pub fn open_path(path: &Path) -> Result<(), String> {
+    let path = HSTRING::from(path.to_string_lossy().into_owned());
+    let result = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("无法用默认应用打开文件".to_string())
+    }
+}
+
+pub fn reveal_path(path: &Path) -> Result<(), String> {
+    let params = HSTRING::from(format!("/select,\"{}\"", path.display()));
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            &params,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("无法在资源管理器中显示".to_string())
+    }
+}
+
+fn count_refs(html: &str) -> BTreeMap<String, u32> {
+    let mut refs = BTreeMap::new();
+    count_mark(html, "data-file=\"", &mut refs);
+    count_mark(html, REF_PREFIX, &mut refs);
+    refs
+}
+
+fn count_mark(html: &str, mark: &str, refs: &mut BTreeMap<String, u32>) {
+    let mut rest = html;
+    while let Some(start) = rest.find(mark) {
+        rest = &rest[start + mark.len()..];
+        let end = rest
+            .find(|c: char| c == '"' || c == '?' || c == ' ')
+            .unwrap_or(rest.len());
+        let key = &rest[..end];
+        if is_reference_key(key) {
+            *refs.entry(key.to_string()).or_insert(0) += 1;
+        }
+        rest = &rest[end..];
+    }
+}
+
+pub fn is_link_key(key: &str) -> bool {
+    key.strip_prefix(LINK_PREFIX).is_some_and(valid_key_text)
+}
+
+pub fn is_reference_key(key: &str) -> bool {
+    valid_key_text(key) || is_link_key(key)
+}
+
 fn content_hash(bytes: &[u8]) -> String {
     let mut hash = HASH_SEED;
     for byte in bytes {
@@ -231,6 +395,8 @@ mod tests {
         assert!(valid_key_text("0123456789abcdef"));
         assert!(valid_key_text("0123456789abcdef-2"));
         assert!(!valid_key_text("link-0123456789abcdef"));
+        assert!(is_link_key("link-0123456789abcdef"));
+        assert!(is_reference_key("link-0123456789abcdef-2"));
         assert!(!valid_key_text("../0123456789abcdef"));
     }
 
@@ -241,6 +407,8 @@ mod tests {
         let store = AttachmentStore {
             cache_dir: dir.clone(),
             links: HashMap::new(),
+            index_path: dir.join("attachments.json"),
+            notes: BTreeMap::new(),
         };
         let key1 = store.import_bytes(b"hello").unwrap();
         let key2 = store.import_bytes(b"hello").unwrap();
@@ -259,4 +427,71 @@ mod tests {
         assert_eq!(thumb.get_pixel(0, 0).0, [255, 0, 0, 255]);
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn resolves_cached_and_linked_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "desknote-native-link-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("files")).unwrap();
+        let cache_key = "0123456789abcdef";
+        fs::write(dir.join("files").join(cache_key), b"x").unwrap();
+        let linked = dir.join("原文件.log");
+        fs::write(&linked, b"y").unwrap();
+        let link_key = "link-fedcba9876543210";
+        let mut links = HashMap::new();
+        links.insert(link_key.to_string(), linked.clone());
+        let store = AttachmentStore {
+            cache_dir: dir.join("files"),
+            links,
+            index_path: dir.join("attachments.json"),
+            notes: BTreeMap::new(),
+        };
+        assert_eq!(
+            store.resolve_key(cache_key),
+            Some(dir.join("files").join(cache_key))
+        );
+        assert_eq!(store.resolve_key(link_key), Some(linked));
+        assert_eq!(
+            store.resolve(&format!("{REF_PREFIX}{link_key}")),
+            Some(dir.join("原文件.log"))
+        );
+        assert_eq!(store.resolve(&format!("{REF_PREFIX}../x")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_note_writes_reference_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "desknote-native-index-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = AttachmentStore {
+            cache_dir: dir.join("files"),
+            links: HashMap::new(),
+            index_path: dir.join("attachments.json"),
+            notes: BTreeMap::new(),
+        };
+        let note = PathBuf::from(r"D:\Notes\测试.html");
+        let key = "0123456789abcdef";
+        let html = format!(
+            r#"<p><img src="attachment://{key}"><span class="note-file" data-file="{key}" data-name="a">a</span></p>"#
+        );
+        store.sync_note(&note, &html).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.index_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["notes"][r"d:\notes\测试.html"][key],
+            serde_json::Value::from(2)
+        );
+        store.sync_note(&note, "<p></p>").unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.index_path).unwrap()).unwrap();
+        assert!(saved["notes"].as_object().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
