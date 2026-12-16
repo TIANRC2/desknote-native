@@ -1,0 +1,938 @@
+//! Note document model: paragraphs of styled text plus inline media placeholders.
+//! Reads and writes the same HTML fragment format the Tauri editor saved.
+
+use egui_richedit::{Edit, Fragment, Mark, Model, Position, Selection};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marks(u8);
+
+impl Marks {
+    const BOLD: u8 = 1;
+    const ITALIC: u8 = 2;
+    const UNDERLINE: u8 = 4;
+    const STRIKE: u8 = 8;
+
+    pub fn get(self, mark: Mark) -> bool {
+        let bit = match mark {
+            Mark::Bold => Self::BOLD,
+            Mark::Italic => Self::ITALIC,
+            Mark::Underline => Self::UNDERLINE,
+            Mark::Strike => Self::STRIKE,
+        };
+        self.0 & bit != 0
+    }
+
+    pub fn set(&mut self, mark: Mark, on: bool) {
+        let bit = match mark {
+            Mark::Bold => Self::BOLD,
+            Mark::Italic => Self::ITALIC,
+            Mark::Underline => Self::UNDERLINE,
+            Mark::Strike => Self::STRIKE,
+        };
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    pub fn bold(self) -> bool {
+        self.get(Mark::Bold)
+    }
+    pub fn italic(self) -> bool {
+        self.get(Mark::Italic)
+    }
+    pub fn underline(self) -> bool {
+        self.get(Mark::Underline)
+    }
+    pub fn strike(self) -> bool {
+        self.get(Mark::Strike)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Media {
+    Image {
+        src: String,
+        alt: String,
+    },
+    File {
+        file: String,
+        name: String,
+        mime: String,
+        size: u64,
+    },
+}
+
+impl Media {
+    /// One-character stand-in shown in the text editor.
+    pub fn label(&self) -> String {
+        match self {
+            Media::Image { alt, .. } => {
+                if alt.is_empty() {
+                    "[图片]".to_string()
+                } else {
+                    format!("[图片] {alt}")
+                }
+            }
+            Media::File { name, .. } => format!("[附件] {name}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Text(char, Marks),
+    Media(Media),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Paragraph {
+    pub cells: Vec<Cell>,
+}
+
+impl Paragraph {
+    fn text(&self) -> String {
+        self.cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::Text(c, _) => *c,
+                Cell::Media(_) => '\u{FFFC}',
+            })
+            .collect()
+    }
+
+    fn push_text(&mut self, text: &str, marks: Marks) {
+        self.cells
+            .extend(text.chars().map(|c| Cell::Text(c, marks)));
+    }
+
+    fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    fn marks_before(&self, offset: usize) -> Marks {
+        if offset == 0 {
+            return Marks::default();
+        }
+        match self.cells.get(offset - 1) {
+            Some(Cell::Text(_, marks)) => *marks,
+            _ => Marks::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NoteDoc {
+    paragraphs: Vec<Paragraph>,
+    undo: Vec<Vec<Paragraph>>,
+    redo: Vec<Vec<Paragraph>>,
+}
+
+const UNDO_LIMIT: usize = 100;
+
+fn spans(
+    doc: &NoteDoc,
+    from: &Position<usize>,
+    to: &Position<usize>,
+) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+    if from.paragraph > to.paragraph {
+        return None;
+    }
+    let mut out = Vec::new();
+    for p in from.paragraph..=to.paragraph {
+        let para = doc.paragraphs.get(p)?;
+        let start = if p == from.paragraph { from.offset } else { 0 };
+        let end = if p == to.paragraph {
+            to.offset
+        } else {
+            para.len()
+        };
+        if start > end || end > para.len() {
+            return None;
+        }
+        out.push((p, start..end));
+    }
+    Some(out)
+}
+
+impl NoteDoc {
+    pub fn from_html(html: &str) -> Self {
+        let mut paragraphs = parse_html(html);
+        if paragraphs.is_empty() {
+            paragraphs.push(Paragraph::default());
+        }
+        Self {
+            paragraphs,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::from_html("")
+    }
+
+    pub fn to_html(&self) -> String {
+        serialize_html(&self.paragraphs)
+    }
+
+    pub fn paragraph_count(&self) -> usize {
+        self.paragraphs.len()
+    }
+
+    pub fn paragraph_cells(&self, index: usize) -> Option<&[Cell]> {
+        self.paragraphs.get(index).map(|p| p.cells.as_slice())
+    }
+
+    #[allow(dead_code)]
+    pub fn full_text(&self) -> String {
+        self.paragraphs
+            .iter()
+            .map(|p| p.text().replace('\u{FFFC}', ""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn snapshot(&mut self) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.paragraphs.clone());
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(&mut self.paragraphs, previous));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(std::mem::replace(&mut self.paragraphs, next));
+        true
+    }
+
+    /// Clamp a position into the current document (after undo/redo or reload).
+    pub fn clamp(&self, position: &Position<usize>) -> Position<usize> {
+        let paragraph = position.paragraph.min(self.paragraphs.len() - 1);
+        let offset = position.offset.min(self.paragraphs[paragraph].len());
+        Position::new(paragraph, offset)
+    }
+
+    pub fn caret_at_start(&self) -> Selection<usize> {
+        Selection::caret(Position::new(0, 0))
+    }
+}
+
+impl Model for NoteDoc {
+    type Paragraph = usize;
+
+    fn text(&self, paragraph: &usize) -> Option<String> {
+        self.paragraphs.get(*paragraph).map(Paragraph::text)
+    }
+
+    fn next(&self, paragraph: &usize) -> Option<usize> {
+        (*paragraph + 1 < self.paragraphs.len()).then_some(paragraph + 1)
+    }
+
+    fn previous(&self, paragraph: &usize) -> Option<usize> {
+        paragraph.checked_sub(1)
+    }
+
+    fn first(&self) -> Option<usize> {
+        (!self.paragraphs.is_empty()).then_some(0)
+    }
+
+    fn last(&self) -> Option<usize> {
+        self.paragraphs.len().checked_sub(1)
+    }
+
+    fn marked(&self, from: &Position<usize>, to: &Position<usize>, mark: Mark) -> Option<bool> {
+        if from == to {
+            let para = self.paragraphs.get(from.paragraph)?;
+            if from.offset == 0 {
+                return Some(false);
+            }
+            return Some(para.marks_before(from.offset.min(para.len())).get(mark));
+        }
+        let spans = spans(self, from, to)?;
+        let mut seen = false;
+        let mut first = false;
+        for (p, range) in spans {
+            let para = &self.paragraphs[p];
+            for cell in &para.cells[range] {
+                if let Cell::Text(_, marks) = cell {
+                    let value = marks.get(mark);
+                    if !seen {
+                        seen = true;
+                        first = value;
+                    } else if first != value {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(if seen { first } else { false })
+    }
+
+    fn fragment(&self, from: &Position<usize>, to: &Position<usize>) -> Option<Fragment> {
+        let spans = spans(self, from, to)?;
+        let mut out = Vec::with_capacity(spans.len());
+        for (p, range) in spans {
+            out.push(Paragraph {
+                cells: self.paragraphs[p].cells[range].to_vec(),
+            });
+        }
+        Some(Fragment::new(out))
+    }
+
+    fn html(&self, fragment: &Fragment) -> Option<String> {
+        fragment
+            .get::<Vec<Paragraph>>()
+            .map(|paras| serialize_html(paras))
+    }
+
+    fn fragment_from_html(&self, html: &str) -> Option<Fragment> {
+        let mut paras = parse_html(html);
+        if paras.is_empty() {
+            paras.push(Paragraph::default());
+        }
+        Some(Fragment::new(paras))
+    }
+
+    fn paste_fragment(
+        &mut self,
+        at: &Position<usize>,
+        fragment: &Fragment,
+        new_step: bool,
+    ) -> Option<Position<usize>> {
+        let mut inserted = fragment.get::<Vec<Paragraph>>()?.clone();
+        if inserted.is_empty() {
+            return Some(at.clone());
+        }
+        let para = self.paragraphs.get(at.paragraph)?;
+        if at.offset > para.len() {
+            return None;
+        }
+        if new_step {
+            self.snapshot();
+        }
+        let tail = self.paragraphs[at.paragraph].cells.split_off(at.offset);
+        let before = self.paragraphs[at.paragraph].cells.clone();
+        let before_len = before.len();
+        let last_len = inserted.last()?.cells.len();
+        let inserted_len = inserted.len();
+        inserted[0].cells.splice(0..0, before);
+        inserted.last_mut()?.cells.extend(tail);
+        self.paragraphs
+            .splice(at.paragraph..=at.paragraph, inserted);
+        let offset = last_len + if inserted_len == 1 { before_len } else { 0 };
+        Some(Position::new(
+            at.paragraph + inserted_len - 1,
+            offset,
+        ))
+    }
+
+    fn apply(&mut self, edit: Edit<'_, usize>, new_step: bool) -> Option<Position<usize>> {
+        match edit {
+            Edit::Replace { from, to, text } => {
+                if from.paragraph > to.paragraph {
+                    return None;
+                }
+                let tail = {
+                    let last = self.paragraphs.get(to.paragraph)?;
+                    if to.offset > last.len() {
+                        return None;
+                    }
+                    last.cells[to.offset..].to_vec()
+                };
+                let marks = {
+                    let first = self.paragraphs.get(from.paragraph)?;
+                    if from.offset > first.len() {
+                        return None;
+                    }
+                    first.marks_before(from.offset)
+                };
+                if new_step {
+                    self.snapshot();
+                }
+                let inserted: Vec<Cell> =
+                    text.chars().map(|c| Cell::Text(c, marks)).collect();
+                let count = inserted.len();
+                let first = &mut self.paragraphs[from.paragraph];
+                first.cells.truncate(from.offset);
+                first.cells.extend(inserted);
+                first.cells.extend(tail);
+                self.paragraphs
+                    .drain(from.paragraph + 1..=to.paragraph);
+                Some(Position::new(from.paragraph, from.offset + count))
+            }
+            Edit::Split { at } => {
+                let offset = {
+                    let para = self.paragraphs.get(at.paragraph)?;
+                    if at.offset > para.len() {
+                        return None;
+                    }
+                    at.offset
+                };
+                if new_step {
+                    self.snapshot();
+                }
+                let second = Paragraph {
+                    cells: self.paragraphs[at.paragraph].cells.split_off(offset),
+                };
+                self.paragraphs.insert(at.paragraph + 1, second);
+                Some(Position::new(at.paragraph + 1, 0))
+            }
+            Edit::Format {
+                from,
+                to,
+                mark,
+                on,
+            } => {
+                let spans = spans(self, &from, &to)?;
+                if new_step {
+                    self.snapshot();
+                }
+                for (p, range) in spans {
+                    for cell in &mut self.paragraphs[p].cells[range] {
+                        if let Cell::Text(_, marks) = cell {
+                            marks.set(mark, on);
+                        }
+                    }
+                }
+                Some(to)
+            }
+            Edit::Set { .. } => None,
+        }
+    }
+}
+
+// ---------- HTML parsing / serialization ----------
+
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let Some(end) = rest.find(';').filter(|&end| end <= 12) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{00A0}'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(c) = decoded {
+            out.push(c);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote = 0u8;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_attrs(tag: &str) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    // skip tag name
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if name_start == i {
+            break;
+        }
+        let name = tag[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = decode_entities(&tag[value_start..i]);
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = decode_entities(&tag[value_start..i]);
+            }
+        }
+        attrs.insert(name, value);
+    }
+    attrs
+}
+
+fn is_hash_key(key: &str) -> bool {
+    let (hex, extra) = match key.split_once('-') {
+        Some((hex, extra)) => (hex, Some(extra)),
+        None => (key, None),
+    };
+    hex.len() == 16
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+        && extra.is_none_or(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn normalize_src(src: &str) -> String {
+    if is_hash_key(src) {
+        format!("attachment://{src}")
+    } else {
+        src.to_string()
+    }
+}
+
+fn is_block(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+    )
+}
+
+pub fn parse_html(html: &str) -> Vec<Paragraph> {
+    let mut paragraphs: Vec<Paragraph> = Vec::new();
+    let mut current: Option<Paragraph> = None;
+    let mut bold = 0u32;
+    let mut italic = 0u32;
+    let mut underline = 0u32;
+    let mut strike = 0u32;
+    let mut skip_span = 0u32;
+
+    let marks_now = |bold: u32, italic: u32, underline: u32, strike: u32| {
+        let mut marks = Marks::default();
+        marks.set(Mark::Bold, bold > 0);
+        marks.set(Mark::Italic, italic > 0);
+        marks.set(Mark::Underline, underline > 0);
+        marks.set(Mark::Strike, strike > 0);
+        marks
+    };
+    fn ensure(current: &mut Option<Paragraph>) -> &mut Paragraph {
+        current.get_or_insert_with(Paragraph::default)
+    }
+
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next = html[i..].find('<').map_or(html.len(), |p| i + p);
+            let text = decode_entities(&html[i..next]);
+            if skip_span == 0 {
+                let marks = marks_now(bold, italic, underline, strike);
+                let para = ensure(&mut current);
+                para.push_text(&text, marks);
+            }
+            i = next;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(end) = tag_end(html, i) else {
+            break;
+        };
+        let raw = &html[i + 1..end];
+        i = end + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
+            continue;
+        }
+        let closing = trimmed.starts_with('/');
+        let body = trimmed.trim_start_matches('/');
+        let name_end = body
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(body.len());
+        let name = body[..name_end].to_ascii_lowercase();
+        let attrs = if closing {
+            HashMap::new()
+        } else {
+            parse_attrs(body)
+        };
+
+        if skip_span > 0 {
+            if name == "span" {
+                if closing {
+                    skip_span -= 1;
+                } else {
+                    skip_span += 1;
+                }
+            }
+            continue;
+        }
+
+        if closing {
+            match name.as_str() {
+                "strong" | "b" => bold = bold.saturating_sub(1),
+                "em" | "i" => italic = italic.saturating_sub(1),
+                "u" => underline = underline.saturating_sub(1),
+                "s" | "strike" | "del" => strike = strike.saturating_sub(1),
+                _ if is_block(&name) => {
+                    if let Some(p) = current.take() {
+                        paragraphs.push(p);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match name.as_str() {
+            "br" => {
+                let marks = marks_now(bold, italic, underline, strike);
+                ensure(&mut current).cells.push(Cell::Text('\n', marks));
+            }
+            "img" => {
+                let src = attrs.get("src").cloned().unwrap_or_default();
+                let alt = attrs.get("alt").cloned().unwrap_or_default();
+                if !src.is_empty() {
+                    ensure(&mut current)
+                        .cells
+                        .push(Cell::Media(Media::Image {
+                            src: normalize_src(&src),
+                            alt,
+                        }));
+                }
+            }
+            "span" => {
+                let class = attrs.get("class").cloned().unwrap_or_default();
+                if class.split_whitespace().any(|c| c == "note-file") {
+                    let file = attrs.get("data-file").cloned().unwrap_or_default();
+                    let name = attrs
+                        .get("data-name")
+                        .cloned()
+                        .unwrap_or_else(|| "文件".to_string());
+                    let mime = attrs.get("data-mime").cloned().unwrap_or_default();
+                    let size = attrs
+                        .get("data-size")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    ensure(&mut current).cells.push(Cell::Media(Media::File {
+                        file,
+                        name,
+                        mime,
+                        size,
+                    }));
+                    skip_span = 1;
+                }
+            }
+            "strong" | "b" => bold += 1,
+            "em" | "i" => italic += 1,
+            "u" => underline += 1,
+            "s" | "strike" | "del" => strike += 1,
+            _ if is_block(&name) => {
+                if let Some(p) = current.take() {
+                    if !p.cells.is_empty() {
+                        paragraphs.push(p);
+                    }
+                }
+                current = Some(Paragraph::default());
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = current.take() {
+        paragraphs.push(p);
+    }
+    paragraphs
+}
+
+fn escape_text(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br>"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn escape_attr(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn media_html(media: &Media) -> String {
+    match media {
+        Media::Image { src, alt } => {
+            let mut out = String::from("<img src=\"");
+            escape_attr(src, &mut out);
+            out.push('"');
+            if !alt.is_empty() {
+                out.push_str(" alt=\"");
+                escape_attr(alt, &mut out);
+                out.push('"');
+            }
+            out.push('>');
+            out
+        }
+        Media::File {
+            file,
+            name,
+            mime,
+            size,
+        } => {
+            let mut out = String::from(
+                "<span class=\"note-file\" data-file=\"",
+            );
+            escape_attr(file, &mut out);
+            out.push_str("\" data-name=\"");
+            escape_attr(name, &mut out);
+            out.push_str("\" data-mime=\"");
+            escape_attr(mime, &mut out);
+            out.push_str("\" data-size=\"");
+            out.push_str(&size.to_string());
+            out.push_str("\">");
+            escape_text(name, &mut out);
+            out.push_str("</span>");
+            out
+        }
+    }
+}
+
+fn wrap_marks(text: &str, marks: Marks, out: &mut String) {
+    if marks.bold() {
+        out.push_str("<strong>");
+    }
+    if marks.italic() {
+        out.push_str("<em>");
+    }
+    if marks.underline() {
+        out.push_str("<u>");
+    }
+    if marks.strike() {
+        out.push_str("<s>");
+    }
+    escape_text(text, out);
+    if marks.strike() {
+        out.push_str("</s>");
+    }
+    if marks.underline() {
+        out.push_str("</u>");
+    }
+    if marks.italic() {
+        out.push_str("</em>");
+    }
+    if marks.bold() {
+        out.push_str("</strong>");
+    }
+}
+
+pub fn serialize_html(paragraphs: &[Paragraph]) -> String {
+    let mut out = String::new();
+    for para in paragraphs {
+        out.push_str("<p>");
+        let mut i = 0;
+        while i < para.cells.len() {
+            match &para.cells[i] {
+                Cell::Media(media) => {
+                    out.push_str(&media_html(media));
+                    i += 1;
+                }
+                Cell::Text(_, marks) => {
+                    let marks = *marks;
+                    let mut run = String::new();
+                    while i < para.cells.len() {
+                        match &para.cells[i] {
+                            Cell::Text(c, m) if *m == marks => {
+                                run.push(*c);
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    wrap_marks(&run, marks, &mut out);
+                }
+            }
+        }
+        out.push_str("</p>");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_marks_and_media() {
+        let html = concat!(
+            "<p>hello <strong>bold</strong> <em>it</em><br>line2</p>",
+            "<p><img src=\"attachment://0123456789abcdef\" alt=\"图\">",
+            "<span class=\"note-file\" data-file=\"0123456789abcdef-2\" data-name=\"a&amp;b.log\" data-mime=\"text/plain\" data-size=\"12\">a&amp;b.log</span></p>"
+        );
+        let doc = NoteDoc::from_html(html);
+        assert_eq!(doc.paragraph_count(), 2);
+        let out = doc.to_html();
+        let again = NoteDoc::from_html(&out);
+        assert_eq!(doc.to_html(), again.to_html());
+        assert!(out.contains("<strong>bold</strong>"));
+        assert!(out.contains("<em>it</em>"));
+        assert!(out.contains("<br>line2"));
+        assert!(out.contains("<img src=\"attachment://0123456789abcdef\""));
+        assert!(out.contains("data-name=\"a&amp;b.log\""));
+        assert_eq!(doc.full_text(), "hello bold it\nline2\n");
+    }
+
+    #[test]
+    fn normalizes_legacy_image_src() {
+        let doc = NoteDoc::from_html("<p><img src=\"0123456789abcdef\"></p>");
+        assert!(doc.to_html().contains("attachment://0123456789abcdef"));
+    }
+
+    #[test]
+    fn edits_split_join_and_format() {
+        let mut doc = NoteDoc::from_html("<p>abc</p>");
+        let pos = doc
+            .apply(
+                Edit::Replace {
+                    from: Position::new(0, 1),
+                    to: Position::new(0, 2),
+                    text: "XY",
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(pos, Position::new(0, 3));
+        assert_eq!(doc.to_html(), "<p>aXYc</p>");
+        doc.apply(Edit::Split { at: Position::new(0, 2) }, true)
+            .unwrap();
+        assert_eq!(doc.to_html(), "<p>aX</p><p>Yc</p>");
+        doc.apply(
+            Edit::Format {
+                from: Position::new(0, 0),
+                to: Position::new(1, 1),
+                mark: Mark::Bold,
+                on: true,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            doc.to_html(),
+            "<p><strong>aX</strong></p><p><strong>Y</strong>c</p>"
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.to_html(), "<p>aX</p><p>Yc</p>");
+        assert!(doc.redo());
+        assert!(doc.undo() && doc.undo() && doc.undo());
+        assert_eq!(doc.to_html(), "<p>abc</p>");
+    }
+
+    #[test]
+    fn copy_paste_keeps_marks_across_paragraphs() {
+        let mut doc = NoteDoc::from_html("<p><strong>ab</strong></p><p>cd</p>");
+        let frag = doc
+            .fragment(&Position::new(0, 1), &Position::new(1, 1))
+            .unwrap();
+        let caret = Position::new(0, 2);
+        let after = doc.paste_fragment(&caret, &frag, true).unwrap();
+        assert_eq!(after, Position::new(1, 1));
+        assert_eq!(
+            doc.to_html(),
+            "<p><strong>abb</strong></p><p>c</p><p>cd</p>"
+        );
+    }
+
+    #[test]
+    fn deleted_media_removed() {
+        let mut doc = NoteDoc::from_html(
+            "<p>a<img src=\"attachment://0123456789abcdef\">b</p>",
+        );
+        doc.apply(
+            Edit::Replace {
+                from: Position::new(0, 1),
+                to: Position::new(0, 2),
+                text: "",
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(doc.to_html(), "<p>ab</p>");
+    }
+}

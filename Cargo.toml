@@ -1,0 +1,18 @@
+[package]
+name = "desknote-native"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts", "links"] }
+egui_richedit = "0.18"
+rfd = { version = "0.18", default-features = false }
+memmap2 = "0.9"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
