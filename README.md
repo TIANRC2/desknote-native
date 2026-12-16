@@ -1,9 +1,10 @@
 # Desknote 原生版（egui）
 
-用 Rust + egui 重写的 Desknote 桌面界面，不再依赖 WebView2。当前完成分阶段迁移的第 1–10 阶段：
+用 Rust + egui 重写的 Desknote 桌面界面，不再依赖 WebView2。当前完成分阶段迁移的第 1–11 阶段：
 主窗口、便笺 HTML 读写、富文本编辑、图片缩略图/附件卡片与附件导入、图片查看器、附件打开/定位、附件索引同步、
 多窗口便笺和系统剪贴板多格式复制、设置弹窗与全部便笺总览窗口、系统托盘与后台常驻、
-全局快捷键、剪贴板历史和全局粘贴投递、剪贴栏面板窗口、自动添加与用后即移除，以及设置页剩余项。
+全局快捷键、剪贴板历史和全局粘贴投递、剪贴栏面板窗口、自动添加与用后即移除、设置页剩余项，
+以及粘贴后删除原文、开机自启、单实例与发布打包。
 
 ## 运行
 
@@ -58,7 +59,24 @@ cargo test
   附件保存方式可切「单独保存 / 引用原文件」，引用模式登记 `link-*` 到 `attachments.json` 并直接使用原路径；
   附件缓存位置可选择并在保存时迁移内容哈希文件（保留用户文件、同目录不重复迁移），支持恢复默认；
   「立即清理」按索引引用、当前文档与剪贴板历史保留引用并删除超过 5 分钟的无引用缓存文件；显示版本号。
-- 命令行参数可打开指定便笺：`desknote-native.exe path\to\note.html`。
+- 第 11 阶段：设置页新增「粘贴后删除原文」（外部 Ctrl+V 且剪贴板仍是本应用写入内容时，按文档未变更校验删除便笺原选区）；
+  「开机自启」写入 HKCU Run 项（`--autostart` 启动时隐藏到托盘）；单实例通过本地 TCP 端口转发参数，第二次启动会唤起已有实例或打开传入便笺；
+  窗口使用应用图标；版本号提升到 0.6.0。
+- 命令行参数可打开指定便笺：`Desknote.exe path\to\note.html`。
+
+## 发布
+
+```powershell
+cd native
+cargo build --release
+& "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe" installer.nsi
+```
+
+产物在 `native\target\release\bundle\`：
+- `Desknote_0.6.0_x64-setup.exe`（NSIS 安装包，默认安装到 `%LOCALAPPDATA%\Programs\Desknote`，带开始菜单快捷方式与卸载项）
+- `Desknote_0.6.0_x64-portable.zip`（便携版：`Desknote.exe` + 本说明）
+
+GitHub Actions 在推送 `v*` 标签时构建测试、生成安装包和便携包并发布到 Release（`.github/workflows/release.yml`）。
 
 ## 实测内存（release，单窗口，单进程）
 
@@ -66,9 +84,8 @@ cargo test
 - 含 1 张图片和 1 个附件卡片：PWS ≈ 54 MB，Private ≈ 101 MB，Working Set ≈ 90 MB。
 - 对比原 Tauri/WebView2 安装版单窗口：PWS ≈ 137–150 MB，7 个进程。
 
-## 后续阶段
+## 尚未迁移 / 已知限制
 
-1. 图片查看器的标注/多图选择，便笺文件重命名/另存为等细节补齐。
-2. 多窗口便笺、剪贴板格式（CF_HDROP/CF_HTML/CF_UNICODETEXT）、复制与全局投递。
-3. 剪贴栏、总览窗口、托盘、全局快捷键、设置页与自动添加。
-4. 单实例、开机自启、自动更新与安装包发布。
+- 图片查看器的标注与多图框选尚未迁移。
+- 自动更新尚未接入（原生版通过重新运行安装包升级）；Win+V 历史选择消费的细分处理未完全对齐。
+- 开机自启、热键录制只覆盖 Ctrl/Alt/Shift 组合（egui 键盘事件不提供 Win 键修饰）。

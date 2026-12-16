@@ -135,6 +135,9 @@ pub fn start(ctx: eframe::egui::Context) {
     std::thread::spawn(move || loop {
         if PASTE_PENDING.swap(false, Ordering::SeqCst) {
             consume_on_paste();
+            if crate::hotkeys::foreground_pid() != std::process::id() {
+                crate::deletepaste::consume_on_global_paste();
+            }
         }
         poll();
         sleep(Duration::from_millis(50));

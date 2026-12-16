@@ -87,6 +87,48 @@ pub fn default_cache_dir() -> PathBuf {
         .join("files")
 }
 
+pub fn delete_on_paste() -> bool {
+    load()
+        .get("desknote.deleteOnPaste")
+        .and_then(|value| value.as_str())
+        == Some("on")
+}
+
+const AUTOSTART_VALUE: &str = "Desknote";
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg")
+        .args(["query", RUN_KEY, "/v", AUTOSTART_VALUE])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let status = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let value = format!("\"{}\" --autostart", exe.display());
+        std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", AUTOSTART_VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
+            .creation_flags(0x0800_0000)
+            .status()
+    } else {
+        std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", AUTOSTART_VALUE, "/f"])
+            .creation_flags(0x0800_0000)
+            .status()
+    };
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("更新开机自启设置失败".to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn save_dir() -> Option<PathBuf> {
     let dir = load()
         .get("desknote.saveDir")?

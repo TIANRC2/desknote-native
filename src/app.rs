@@ -13,7 +13,7 @@ use eframe::egui::{
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
-use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, RichEdit, Selection};
+use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, Position, RichEdit, Selection};
 
 use crate::attachments::{
     media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
@@ -121,6 +121,8 @@ pub struct DesknoteApp {
     settings_attachment_reference: bool,
     settings_cache_dir: String,
     settings_cache_status: Option<String>,
+    settings_delete_on_paste: bool,
+    settings_autostart: bool,
     focus_pending: bool,
     is_root: bool,
     quit_requested: bool,
@@ -166,6 +168,8 @@ impl DesknoteApp {
             settings_attachment_reference: false,
             settings_cache_dir: String::new(),
             settings_cache_status: None,
+            settings_delete_on_paste: false,
+            settings_autostart: false,
             focus_pending: false,
             is_root,
             quit_requested: false,
@@ -205,6 +209,31 @@ impl DesknoteApp {
             crate::autoadd::AutoContent::Media(items) => self.doc.append_auto_media(id, items),
         };
         if added {
+            self.restore_after_doc_change();
+            self.changed = true;
+        }
+    }
+
+    fn register_pending_delete(&self, from: &Position<usize>, to: &Position<usize>) {
+        let html = self.doc.to_html();
+        crate::deletepaste::register(
+            self.instance_id,
+            from.clone(),
+            to.clone(),
+            crate::deletepaste::doc_hash(&html),
+        );
+    }
+
+    pub fn apply_paste_delete(
+        &mut self,
+        from: Position<usize>,
+        to: Position<usize>,
+        expected_hash: u64,
+    ) {
+        if crate::deletepaste::doc_hash(&self.doc.to_html()) != expected_hash {
+            return;
+        }
+        if self.doc.remove_range(&from, &to) {
             self.restore_after_doc_change();
             self.changed = true;
         }
@@ -964,6 +993,7 @@ impl DesknoteApp {
             return;
         };
         crate::clipboard::SYSTEM_CLIPBOARD.put(ui.ctx(), &text, Some(&html));
+        self.register_pending_delete(&from, &to);
         self.message = Some("已复制".to_string());
     }
 
@@ -1005,6 +1035,8 @@ impl DesknoteApp {
                     .map(|dir| dir.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.settings_cache_status = None;
+                self.settings_delete_on_paste = settings::delete_on_paste();
+                self.settings_autostart = settings::autostart_enabled();
                 self.settings_open = true;
             }
             Action::New => {
@@ -1191,6 +1223,29 @@ impl DesknoteApp {
                     });
 
                     ui.add_space(12.0);
+                    ui.label(RichText::new("复制与启动").strong());
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.settings_delete_on_paste, "粘贴后删除原文");
+                    ui.label(
+                        RichText::new("在便笺里复制内容，到其他应用粘贴后自动删除便笺里的原文。")
+                            .small()
+                            .weak(),
+                    );
+                    let autostart_before = self.settings_autostart;
+                    if ui
+                        .checkbox(&mut self.settings_autostart, "开机自启（登录后驻留托盘）")
+                        .changed()
+                    {
+                        match settings::set_autostart(self.settings_autostart) {
+                            Ok(()) => self.settings_error = None,
+                            Err(error) => {
+                                self.settings_autostart = autostart_before;
+                                self.settings_error = Some(format!("设置开机自启失败：{error}"));
+                            }
+                        }
+                    }
+
+                    ui.add_space(12.0);
                     ui.label(RichText::new("附件保存方式").strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -1353,6 +1408,12 @@ impl DesknoteApp {
                 settings::set(
                     "desknote.autoAddFile",
                     Some(if self.settings_auto_file { "on" } else { "off" }),
+                )
+            })
+            .and_then(|()| {
+                settings::set(
+                    "desknote.deleteOnPaste",
+                    Some(if self.settings_delete_on_paste { "on" } else { "off" }),
                 )
             })
             .and_then(|()| settings::set("desknote.attachmentMode", Some(mode)))
@@ -1601,7 +1662,28 @@ impl DesknoteApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if !self.settings_open && self.confirm.is_none() {
-                        self.changed |= self.editor.input(ui, &mut self.doc);
+                        let seq_before = crate::clipboard::written_sequence();
+                        let selection_before = self.editor.selection().cloned();
+                        let input_changed = self.editor.input(ui, &mut self.doc);
+                        self.changed |= input_changed;
+                        if !input_changed
+                            && crate::clipboard::written_sequence() != seq_before
+                        {
+                            if let Some(selection) = selection_before {
+                                if !selection.is_caret() {
+                                    let anchor =
+                                        (selection.anchor.paragraph, selection.anchor.offset);
+                                    let focus =
+                                        (selection.focus.paragraph, selection.focus.offset);
+                                    let (from, to) = if anchor <= focus {
+                                        (selection.anchor, selection.focus)
+                                    } else {
+                                        (selection.focus, selection.anchor)
+                                    };
+                                    self.register_pending_delete(&from, &to);
+                                }
+                            }
+                        }
                     }
 
                     ui.add_space(16.0);
@@ -1647,19 +1729,27 @@ pub struct NativeApp {
     pending_tray_spawn: bool,
     panel: crate::panel::ClipboardPanel,
     last_foreign: Option<(isize, u32)>,
+    hide_on_start: bool,
+    icon: Option<egui::IconData>,
 }
 
 impl NativeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, autostart: bool) -> Self {
         setup_fonts(&cc.egui_ctx);
         let ctx = &cc.egui_ctx;
+        crate::instance::set_context(ctx.clone());
+        crate::deletepaste::set_context(ctx.clone());
         ctx.set_visuals(egui::Visuals::light());
         let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
         ctx.set_style_of(egui::Theme::Light, style);
 
-        let initial = std::env::args_os().nth(1).map(PathBuf::from);
+        let initial = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+        let icon = window_icon();
         let root = DesknoteApp::new_window(ctx, initial, true);
         crate::autoadd::set_target(root.instance_id());
         let panel = crate::panel::ClipboardPanel::new();
@@ -1684,6 +1774,8 @@ impl NativeApp {
             pending_tray_spawn: false,
             panel,
             last_foreign: None,
+            hide_on_start: autostart,
+            icon,
         }
     }
 
@@ -1692,11 +1784,14 @@ impl NativeApp {
         self.next_window += 1;
         let id = egui::ViewportId::from_hash_of(("note-window", n));
         let offset = 24.0 * (self.windows.len() as f32 - 1.0).min(8.0);
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 860.0])
             .with_min_inner_size([640.0, 480.0])
             .with_title("Desknote")
             .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
+        if let Some(icon) = self.icon.clone() {
+            builder = builder.with_icon(icon);
+        }
         let mut window = DesknoteApp::new_window(ctx, initial, false);
         window.focus_pending = true;
         crate::autoadd::set_target(window.instance_id());
@@ -1859,6 +1954,10 @@ impl NativeApp {
 impl eframe::App for NativeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_tray(ctx);
+        if self.hide_on_start {
+            self.hide_on_start = false;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(false));
+        }
         if !self.hotkeys_started {
             self.hotkeys_started = true;
             crate::hotkeys::start(ctx.clone());
@@ -1870,6 +1969,32 @@ impl eframe::App for NativeApp {
         self.process_tray(ctx);
         self.process_hotkeys(ctx);
         self.process_auto_add(ctx);
+        for message in crate::instance::take_messages() {
+            let mut opened = false;
+            let has_autostart = message.iter().any(|arg| arg == "--autostart");
+            for arg in &message {
+                if arg == "--autostart" {
+                    continue;
+                }
+                let path = PathBuf::from(arg);
+                if path.is_file() {
+                    self.open_note_window(ctx, path);
+                    opened = true;
+                }
+            }
+            if !opened && !has_autostart {
+                self.show_root(ctx);
+            }
+        }
+        for event in crate::deletepaste::take_events() {
+            if let Some((_, _, window)) = self
+                .windows
+                .iter_mut()
+                .find(|(_, _, window)| window.instance_id() == event.window_id)
+            {
+                window.apply_paste_delete(event.from, event.to, event.doc_hash);
+            }
+        }
         if let Some((hwnd, pid, _)) = crate::hotkeys::foreground_window() {
             if pid != std::process::id() && pid != 0 {
                 self.last_foreign = Some((hwnd, pid));
@@ -1969,6 +2094,17 @@ impl eframe::App for NativeApp {
             let _ = crate::hotkeys::take_copy();
         }
     }
+}
+
+pub fn window_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../../app/src-tauri/icons/icon.png"))
+        .ok()?
+        .to_rgba8();
+    Some(egui::IconData {
+        rgba: image.as_raw().clone(),
+        width: image.width(),
+        height: image.height(),
+    })
 }
 
 fn text_format(marks: Marks, ink: Color32) -> TextFormat {

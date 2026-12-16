@@ -385,6 +385,13 @@ impl NoteDoc {
         Some(parts.join("\n"))
     }
 
+    pub fn remove_range(&mut self, from: &Position<usize>, to: &Position<usize>) -> bool {
+        if from == to || from.paragraph > to.paragraph {
+            return false;
+        }
+        self.replace_cells(from, to, Vec::new(), true).is_some()
+    }
+
     pub fn insert_html(
         &mut self,
         selection: &Selection<usize>,
