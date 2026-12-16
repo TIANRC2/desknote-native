@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use windows::core::{HSTRING, w};
@@ -19,7 +21,7 @@ const LINK_PREFIX: &str = "link-";
 
 pub struct AttachmentStore {
     cache_dir: PathBuf,
-    links: HashMap<String, PathBuf>,
+    links: Mutex<HashMap<String, PathBuf>>,
     index_path: PathBuf,
     notes: BTreeMap<String, BTreeMap<String, u32>>,
 }
@@ -75,7 +77,7 @@ impl AttachmentStore {
             .unwrap_or_default();
         Self {
             cache_dir,
-            links,
+            links: Mutex::new(links),
             index_path,
             notes,
         }
@@ -89,8 +91,8 @@ impl AttachmentStore {
         if !is_reference_key(key) {
             return None;
         }
-        if let Some(path) = self.links.get(key) {
-            return path.is_file().then(|| path.clone());
+        if let Some(path) = self.links.lock().unwrap().get(key).cloned() {
+            return path.is_file().then_some(path);
         }
         let path = self.cache_dir.join(key);
         path.is_file().then_some(path)
@@ -117,6 +119,11 @@ impl AttachmentStore {
     }
 
     fn save_index(&self) -> Result<(), String> {
+        let links = self.links.lock().unwrap().clone();
+        self.save_index_with_links(&links)
+    }
+
+    fn save_index_with_links(&self, links: &HashMap<String, PathBuf>) -> Result<(), String> {
         let notes: serde_json::Map<String, serde_json::Value> = self
             .notes
             .iter()
@@ -130,9 +137,8 @@ impl AttachmentStore {
             .collect();
         let mut root = serde_json::Map::new();
         root.insert("notes".to_string(), serde_json::Value::Object(notes));
-        if !self.links.is_empty() {
-            let links: serde_json::Map<String, serde_json::Value> = self
-                .links
+        if !links.is_empty() {
+            let links: serde_json::Map<String, serde_json::Value> = links
                 .iter()
                 .map(|(key, path)| {
                     (
@@ -151,6 +157,37 @@ impl AttachmentStore {
         let temp = self.index_path.with_extension("json.tmp");
         fs::write(&temp, bytes).map_err(|e| e.to_string())?;
         fs::rename(&temp, &self.index_path).map_err(|e| e.to_string())
+    }
+
+    /// Register an original file path as `link-*` reference (reference mode).
+    pub fn link_file(&self, path: &Path) -> Result<String, String> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err("找不到原文件".to_string());
+        }
+        let base = format!(
+            "{LINK_PREFIX}{}",
+            content_hash(path.as_os_str().as_encoded_bytes())
+        );
+        let mut links = self.links.lock().unwrap();
+        let mut key = base.clone();
+        let mut suffix = 1;
+        loop {
+            if let Some(existing) = links.get(&key) {
+                if existing == path {
+                    return Ok(key);
+                }
+                key = format!("{base}-{suffix}");
+                suffix += 1;
+                continue;
+            }
+            links.insert(key.clone(), path.to_path_buf());
+            let result = self.save_index_with_links(&links);
+            if let Err(error) = result {
+                links.remove(&key);
+                return Err(error);
+            }
+            return Ok(key);
+        }
     }
 
     pub fn read_source(&self, src: &str) -> Result<Vec<u8>, String> {
@@ -258,16 +295,65 @@ pub fn media_from_path(
     store: &AttachmentStore,
     path: &std::path::Path,
 ) -> Result<crate::document::Media, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    media_from_path_inner(store, path, false)
+}
+
+pub fn media_from_path_as_file(
+    store: &AttachmentStore,
+    path: &std::path::Path,
+) -> Result<crate::document::Media, String> {
+    media_from_path_inner(store, path, true)
+}
+
+fn media_from_path_inner(
+    store: &AttachmentStore,
+    path: &std::path::Path,
+    allow_large_image_as_file: bool,
+) -> Result<crate::document::Media, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("只能添加文件".to_string());
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "文件".to_string());
-    let is_image = is_image_bytes(&bytes);
-    let mime = mime_of(&bytes, &name);
-    let len = bytes.len() as u64;
+    let mut head = [0u8; 1024];
+    let read = {
+        use std::io::Read;
+        fs::File::open(path)
+            .and_then(|mut file| file.read(&mut head))
+            .unwrap_or(0)
+    };
+    let mime = mime_of(&head[..read], &name);
+    let size = meta.len();
+    if crate::settings::reference_attachments() {
+        let key = store.link_file(path)?;
+        if mime.starts_with("image/") && (size <= 50 * 1024 * 1024 || !allow_large_image_as_file) {
+            return Ok(crate::document::Media::Image {
+                src: format!("{REF_PREFIX}{key}"),
+                alt: String::new(),
+            });
+        }
+        return Ok(crate::document::Media::File {
+            file: key,
+            name,
+            mime,
+            size,
+        });
+    }
+    if size > 1024 * 1024 * 1024 {
+        return Err("单独保存的附件最大 1 GB".to_string());
+    }
+    if size > 50 * 1024 * 1024 && mime.starts_with("image/") && !allow_large_image_as_file {
+        return Err("单独保存的图片最大 50 MB".to_string());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let key = store.import_bytes(&bytes)?;
-    if is_image {
+    if mime.starts_with("image/")
+        && size <= 50 * 1024 * 1024
+        && is_image_bytes(&bytes)
+    {
         Ok(crate::document::Media::Image {
             src: format!("{REF_PREFIX}{key}"),
             alt: String::new(),
@@ -277,9 +363,117 @@ pub fn media_from_path(
             file: key,
             name,
             mime,
-            size: len,
+            size,
         })
     }
+}
+
+/// Copy content-addressed blobs to a new cache directory, then remove them from the old one.
+pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<usize, String> {
+    if same_dir(from, to) {
+        return Ok(0);
+    }
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let mut moved = 0;
+    if let Ok(entries) = fs::read_dir(from) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !valid_key_text(name) {
+                continue;
+            }
+            let dest = to.join(name);
+            if dest.exists() {
+                if !dest.is_file() {
+                    return Err(format!("缓存位置里已有同名文件夹：{name}"));
+                }
+                let same = fs::read(&dest)
+                    .ok()
+                    .zip(fs::read(&path).ok())
+                    .is_some_and(|(a, b)| a == b);
+                if !same {
+                    return Err(format!("目标位置已有同名但内容不同的文件：{name}"));
+                }
+                continue;
+            }
+            fs::copy(&path, &dest).map_err(|e| format!("复制缓存失败：{e}"))?;
+            moved += 1;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(from) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if valid_key_text(name) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(moved)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy());
+    }
+    a.to_string_lossy()
+        .replace('/', "\\")
+        .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+}
+
+/// Delete unreferenced content blobs older than the grace period.
+pub fn cleanup_now(store: &AttachmentStore, keep: &[String]) -> Result<usize, String> {
+    let mut referenced = std::collections::BTreeSet::new();
+    for refs in store.notes.values() {
+        referenced.extend(refs.keys().cloned());
+    }
+    referenced.extend(keep.iter().cloned());
+    let mut deleted = 0;
+    let now = SystemTime::now();
+    let Ok(entries) = fs::read_dir(&store.cache_dir) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !valid_key_text(name) || referenced.contains(name) {
+            continue;
+        }
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age < Duration::from_secs(300));
+        if fresh {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+pub fn referenced_keys(html: &str) -> Vec<String> {
+    count_refs(html).into_keys().filter(|k| valid_key_text(k)).collect()
 }
 
 /// Encode a pasted egui image as PNG and import it as an attachment.
@@ -406,7 +600,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = AttachmentStore {
             cache_dir: dir.clone(),
-            links: HashMap::new(),
+            links: Mutex::new(HashMap::new()),
             index_path: dir.join("attachments.json"),
             notes: BTreeMap::new(),
         };
@@ -444,7 +638,7 @@ mod tests {
         links.insert(link_key.to_string(), linked.clone());
         let store = AttachmentStore {
             cache_dir: dir.join("files"),
-            links,
+            links: Mutex::new(links),
             index_path: dir.join("attachments.json"),
             notes: BTreeMap::new(),
         };
@@ -471,7 +665,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut store = AttachmentStore {
             cache_dir: dir.join("files"),
-            links: HashMap::new(),
+            links: Mutex::new(HashMap::new()),
             index_path: dir.join("attachments.json"),
             notes: BTreeMap::new(),
         };
@@ -491,6 +685,52 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&store.index_path).unwrap()).unwrap();
         assert!(saved["notes"].as_object().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_file_registers_and_resolves_original_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "desknote-native-linkfile-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("files")).unwrap();
+        let original = dir.join("报告.log");
+        fs::write(&original, b"log").unwrap();
+        let store = AttachmentStore {
+            cache_dir: dir.join("files"),
+            links: Mutex::new(HashMap::new()),
+            index_path: dir.join("attachments.json"),
+            notes: BTreeMap::new(),
+        };
+        let key = store.link_file(&original).unwrap();
+        assert!(key.starts_with("link-"));
+        assert_eq!(store.resolve_key(&key), Some(original.clone()));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.index_path).unwrap()).unwrap();
+        assert_eq!(saved["links"][&key], original.to_string_lossy().as_ref());
+        assert_eq!(store.link_file(&original).unwrap(), key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_cache_moves_hash_files_and_keeps_user_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "desknote-native-migrate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let from = dir.join("old");
+        let to = dir.join("new");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("0123456789abcdef"), b"blob").unwrap();
+        fs::write(from.join("我的笔记.txt"), b"user").unwrap();
+        let moved = migrate_cache_dir(&from, &to).unwrap();
+        assert_eq!(moved, 1);
+        assert!(to.join("0123456789abcdef").is_file());
+        assert!(!from.join("0123456789abcdef").exists());
+        assert!(from.join("我的笔记.txt").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

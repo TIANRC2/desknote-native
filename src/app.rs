@@ -116,6 +116,11 @@ pub struct DesknoteApp {
     settings_auto_image: bool,
     settings_auto_text: bool,
     settings_auto_file: bool,
+    settings_hotkeys: crate::hotkeys::Hotkeys,
+    recording_hotkey: Option<usize>,
+    settings_attachment_reference: bool,
+    settings_cache_dir: String,
+    settings_cache_status: Option<String>,
     focus_pending: bool,
     is_root: bool,
     quit_requested: bool,
@@ -156,6 +161,11 @@ impl DesknoteApp {
             settings_auto_image: true,
             settings_auto_text: true,
             settings_auto_file: true,
+            settings_hotkeys: crate::hotkeys::Hotkeys::default(),
+            recording_hotkey: None,
+            settings_attachment_reference: false,
+            settings_cache_dir: String::new(),
+            settings_cache_status: None,
             focus_pending: false,
             is_root,
             quit_requested: false,
@@ -988,6 +998,13 @@ impl DesknoteApp {
                 self.settings_auto_image = image;
                 self.settings_auto_text = text;
                 self.settings_auto_file = file;
+                self.settings_hotkeys = crate::hotkeys::load();
+                self.recording_hotkey = None;
+                self.settings_attachment_reference = settings::reference_attachments();
+                self.settings_cache_dir = settings::cache_dir()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.settings_cache_status = None;
                 self.settings_open = true;
             }
             Action::New => {
@@ -1026,70 +1043,219 @@ impl DesknoteApp {
         ui.ctx().request_repaint();
     }
 
+    fn stop_hotkey_recording(&mut self) {
+        if self.recording_hotkey.take().is_some() {
+            crate::hotkeys::set_paused(false);
+        }
+    }
+
+    fn capture_hotkey(&mut self, ui: &Ui) {
+        let Some(index) = self.recording_hotkey else {
+            return;
+        };
+        let events = ui.input(|input| input.events.clone());
+        let mut chosen = None;
+        let mut cancel = false;
+        for event in events {
+            if let Event::Key {
+                key,
+                physical_key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = event
+            {
+                if key == Key::Escape {
+                    cancel = true;
+                    break;
+                }
+                if let Some(combo) = combo_name(key, physical_key, modifiers) {
+                    chosen = Some(combo);
+                    break;
+                }
+            }
+        }
+        if cancel || chosen.is_some() {
+            self.recording_hotkey = None;
+            crate::hotkeys::set_paused(false);
+        }
+        if let Some(combo) = chosen {
+            match index {
+                0 => self.settings_hotkeys.copy = combo,
+                1 => self.settings_hotkeys.paste = combo,
+                2 => self.settings_hotkeys.open = combo,
+                _ => self.settings_hotkeys.show = combo,
+            }
+        }
+    }
+
     fn show_settings(&mut self, ui: &Ui) {
         if !self.settings_open {
             return;
         }
-        let cache_dir = self.store.cache_dir().to_path_buf();
-        let mut pick = false;
-        let mut clear = false;
+        self.capture_hotkey(ui);
+        let current_cache_dir = self.store.cache_dir().to_path_buf();
+        let mut pick_save = false;
+        let mut clear_save = false;
+        let mut pick_cache = false;
+        let mut reset_cache = false;
+        let mut cleanup = false;
         let mut save = false;
         let mut close = false;
+        let mut start_recording: Option<usize> = None;
+        let labels = ["复制", "粘贴", "打开剪贴栏", "显示便笺"];
+        let values = [
+            self.settings_hotkeys.copy.clone(),
+            self.settings_hotkeys.paste.clone(),
+            self.settings_hotkeys.open.clone(),
+            self.settings_hotkeys.show.clone(),
+        ];
+        let recording = self.recording_hotkey;
         egui::Modal::new(Id::unique(("settings", self.instance_id))).show(ui.ctx(), |ui| {
-            ui.set_width(460.0);
+            ui.set_width(500.0);
             ui.heading("设置");
-            ui.add_space(8.0);
-            ui.label(RichText::new("新便笺默认保存目录").strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.settings_save_dir)
-                        .desired_width(300.0)
-                        .hint_text("未设置，保存时弹出选择框"),
-                );
-                if ui.button("选择…").clicked() {
-                    pick = true;
-                }
-                if ui.button("清空").clicked() {
-                    clear = true;
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("关闭主窗口时").strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(self.settings_close_background, "后台运行（托盘）")
-                    .clicked()
-                {
-                    self.settings_close_background = true;
-                }
-                if ui
-                    .selectable_label(!self.settings_close_background, "退出程序")
-                    .clicked()
-                {
-                    self.settings_close_background = false;
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("自动添加到最近便笺").strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings_auto_image, "截图");
-                ui.checkbox(&mut self.settings_auto_text, "文字");
-                ui.checkbox(&mut self.settings_auto_file, "文件");
-            });
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("附件缓存目录：{}", cache_dir.display()))
-                    .small()
-                    .weak(),
-            );
-            if let Some(error) = &self.settings_error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(error).color(Color32::from_rgb(196, 50, 43)).small());
-            }
-            ui.add_space(14.0);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(600.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("快捷键").strong());
+                    ui.add_space(4.0);
+                    for (index, label) in labels.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([110.0, 24.0], egui::Label::new(*label));
+                            let text = if recording == Some(index) {
+                                "按下快捷键…".to_string()
+                            } else {
+                                values[index].clone()
+                            };
+                            if ui
+                                .add_sized(
+                                    [220.0, 26.0],
+                                    egui::Button::new(text).selected(recording == Some(index)),
+                                )
+                                .clicked()
+                            {
+                                start_recording = Some(index);
+                            }
+                        });
+                    }
+                    ui.label(
+                        RichText::new("点击后按下新的组合，至少带 Ctrl、Alt 或 Shift；Esc 取消。")
+                            .small()
+                            .weak(),
+                    );
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("新便笺默认保存目录").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.settings_save_dir)
+                                .desired_width(300.0)
+                                .hint_text("未设置，保存时弹出选择框"),
+                        );
+                        if ui.button("选择…").clicked() {
+                            pick_save = true;
+                        }
+                        if ui.button("清空").clicked() {
+                            clear_save = true;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("关闭主窗口时").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.settings_close_background, "后台运行（托盘）")
+                            .clicked()
+                        {
+                            self.settings_close_background = true;
+                        }
+                        if ui
+                            .selectable_label(!self.settings_close_background, "退出程序")
+                            .clicked()
+                        {
+                            self.settings_close_background = false;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("自动添加到最近便笺").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.settings_auto_image, "截图");
+                        ui.checkbox(&mut self.settings_auto_text, "文字");
+                        ui.checkbox(&mut self.settings_auto_file, "文件");
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("附件保存方式").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(!self.settings_attachment_reference, "单独保存")
+                            .clicked()
+                        {
+                            self.settings_attachment_reference = false;
+                        }
+                        if ui
+                            .selectable_label(self.settings_attachment_reference, "引用原文件")
+                            .clicked()
+                        {
+                            self.settings_attachment_reference = true;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("附件缓存位置").strong());
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("当前：{}", current_cache_dir.display()))
+                            .small()
+                            .weak(),
+                    );
+                    if !self.settings_cache_dir.trim().is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "保存后迁移到：{}",
+                                self.settings_cache_dir.trim()
+                            ))
+                            .small(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("选择…").clicked() {
+                            pick_cache = true;
+                        }
+                        if ui.button("恢复默认").clicked() {
+                            reset_cache = true;
+                        }
+                        if ui.button("立即清理").clicked() {
+                            cleanup = true;
+                        }
+                    });
+                    if let Some(status) = &self.settings_cache_status {
+                        ui.label(RichText::new(status).small().weak());
+                    }
+
+                    if let Some(error) = &self.settings_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(error)
+                                .color(Color32::from_rgb(196, 50, 43))
+                                .small(),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("Desknote 原生版 {}", env!("CARGO_PKG_VERSION")))
+                            .small()
+                            .weak(),
+                    );
+                });
+            ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("取消").clicked() {
                     close = true;
@@ -1099,20 +1265,72 @@ impl DesknoteApp {
                 }
             });
         });
-        if pick {
+        if let Some(index) = start_recording {
+            if self.recording_hotkey != Some(index) {
+                self.stop_hotkey_recording();
+                self.recording_hotkey = Some(index);
+                crate::hotkeys::set_paused(true);
+            }
+        }
+        if pick_save {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 self.settings_save_dir = dir.to_string_lossy().into_owned();
             }
         }
-        if clear {
+        if clear_save {
             self.settings_save_dir.clear();
         }
+        if pick_cache {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.settings_cache_dir = dir.to_string_lossy().into_owned();
+                self.settings_cache_status = None;
+            }
+        }
+        if reset_cache {
+            self.settings_cache_dir.clear();
+            self.settings_cache_status = None;
+        }
+        if cleanup {
+            let mut keep = crate::attachments::referenced_keys(&self.doc.to_html());
+            keep.extend(crate::history::referenced_keys());
+            let fresh = crate::attachments::AttachmentStore::load();
+            match crate::attachments::cleanup_now(&fresh, &keep) {
+                Ok(0) => self.settings_cache_status = Some("没有可清理的文件".to_string()),
+                Ok(count) => {
+                    self.settings_cache_status =
+                        Some(format!("已清理 {count} 个无引用文件"));
+                }
+                Err(error) => self.settings_error = Some(error),
+            }
+        }
         if save {
+            self.stop_hotkey_recording();
+            if let Err(error) = crate::hotkeys::validate(&self.settings_hotkeys) {
+                self.settings_error = Some(error);
+                return;
+            }
+            let cache_draft = self.settings_cache_dir.trim().to_string();
+            let target_cache = if cache_draft.is_empty() {
+                settings::default_cache_dir()
+            } else {
+                PathBuf::from(&cache_draft)
+            };
+            if let Err(error) =
+                crate::attachments::migrate_cache_dir(&current_cache_dir, &target_cache)
+            {
+                self.settings_error = Some(format!("迁移缓存失败：{error}"));
+                return;
+            }
             let value = self.settings_save_dir.trim().to_string();
             let behavior = if self.settings_close_background {
                 "background"
             } else {
                 "quit"
+            };
+            let mode = if self.settings_attachment_reference {
+                "reference"
+            } else {
+                "copy"
             };
             let result = settings::set(
                 "desknote.saveDir",
@@ -1136,10 +1354,23 @@ impl DesknoteApp {
                     "desknote.autoAddFile",
                     Some(if self.settings_auto_file { "on" } else { "off" }),
                 )
-            });
+            })
+            .and_then(|()| settings::set("desknote.attachmentMode", Some(mode)))
+            .and_then(|()| {
+                settings::set(
+                    "desknote.cacheDir",
+                    (!cache_draft.is_empty()).then_some(cache_draft.as_str()),
+                )
+            })
+            .and_then(|()| settings::set("desknote.hotkey.copy", Some(&self.settings_hotkeys.copy)))
+            .and_then(|()| settings::set("desknote.hotkey.paste", Some(&self.settings_hotkeys.paste)))
+            .and_then(|()| settings::set("desknote.hotkey.open", Some(&self.settings_hotkeys.open)))
+            .and_then(|()| settings::set("desknote.hotkey.show", Some(&self.settings_hotkeys.show)));
             match result {
                 Ok(()) => {
+                    let _ = crate::hotkeys::apply(self.settings_hotkeys.clone());
                     crate::autoadd::reload_settings();
+                    self.store = AttachmentStore::load();
                     self.settings_open = false;
                     self.settings_error = None;
                     self.message = Some("设置已保存".to_string());
@@ -1148,6 +1379,7 @@ impl DesknoteApp {
             }
         }
         if close {
+            self.stop_hotkey_recording();
             self.settings_open = false;
             self.settings_error = None;
         }
@@ -1231,7 +1463,11 @@ impl DesknoteApp {
         }
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
+        let dialog_open = self.settings_open || self.confirm.is_some();
         ui.input_mut(|input| {
+            if dialog_open {
+                return;
+            }
             let shift = Modifiers {
                 command: true,
                 shift: true,
@@ -1364,7 +1600,9 @@ impl DesknoteApp {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.changed |= self.editor.input(ui, &mut self.doc);
+                    if !self.settings_open && self.confirm.is_none() {
+                        self.changed |= self.editor.input(ui, &mut self.doc);
+                    }
 
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -1820,6 +2058,47 @@ fn fit_text(
         let count = shown.trim_end_matches('…').chars().count().saturating_sub(1);
         shown = format!("{}…", text.chars().take(count).collect::<String>());
     }
+}
+
+fn combo_name(
+    key: Key,
+    physical_key: Option<Key>,
+    modifiers: Modifiers,
+) -> Option<String> {
+    let key = physical_key.unwrap_or(key);
+    let name = match key {
+        Key::A => "A", Key::B => "B", Key::C => "C", Key::D => "D", Key::E => "E",
+        Key::F => "F", Key::G => "G", Key::H => "H", Key::I => "I", Key::J => "J",
+        Key::K => "K", Key::L => "L", Key::M => "M", Key::N => "N", Key::O => "O",
+        Key::P => "P", Key::Q => "Q", Key::R => "R", Key::S => "S", Key::T => "T",
+        Key::U => "U", Key::V => "V", Key::W => "W", Key::X => "X", Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0", Key::Num1 => "1", Key::Num2 => "2", Key::Num3 => "3",
+        Key::Num4 => "4", Key::Num5 => "5", Key::Num6 => "6", Key::Num7 => "7",
+        Key::Num8 => "8", Key::Num9 => "9",
+        Key::F1 => "F1", Key::F2 => "F2", Key::F3 => "F3", Key::F4 => "F4",
+        Key::F5 => "F5", Key::F6 => "F6", Key::F7 => "F7", Key::F8 => "F8",
+        Key::F9 => "F9", Key::F10 => "F10", Key::F11 => "F11", Key::F12 => "F12",
+        Key::F13 => "F13", Key::F14 => "F14", Key::F15 => "F15", Key::F16 => "F16",
+        Key::F17 => "F17", Key::F18 => "F18", Key::F19 => "F19", Key::F20 => "F20",
+        Key::F21 => "F21", Key::F22 => "F22", Key::F23 => "F23", Key::F24 => "F24",
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if modifiers.ctrl || modifiers.command {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(name.to_string());
+    Some(parts.join("+"))
 }
 
 fn format_size(size: u64) -> String {

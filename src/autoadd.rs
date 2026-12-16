@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
 };
 
-use crate::attachments::{AttachmentStore, media_from_path};
+use crate::attachments::{AttachmentStore, media_from_path_as_file};
 use crate::document::Media;
 use crate::settings;
 
@@ -34,7 +34,6 @@ const CF_DIBV5: u32 = 17;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const FILE_LIMIT: u64 = 1024 * 1024 * 1024;
-const IMAGE_LIMIT: u64 = 50 * 1024 * 1024;
 const RECORD_LIMIT: usize = 20;
 
 static ENABLED_IMAGE: AtomicBool = AtomicBool::new(true);
@@ -223,27 +222,8 @@ fn poll() {
                 if !meta.is_file() || meta.len() > FILE_LIMIT {
                     continue;
                 }
-                match media_from_path(&store, path) {
-                    Ok(Media::Image { .. }) if meta.len() > IMAGE_LIMIT => {
-                        if let Ok(bytes) = fs::read(path) {
-                            if let Ok(key) = store.import_bytes(&bytes) {
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "文件".to_string());
-                                items.push(Media::File {
-                                    file: key,
-                                    name,
-                                    mime: crate::attachments::mime_of(&[], &path.to_string_lossy()),
-                                    size: meta.len(),
-                                });
-                            }
-                        }
-                    }
-                    Ok(media) => {
-                        items.push(media);
-                    }
-                    Err(_) => {}
+                if let Ok(media) = media_from_path_as_file(&store, path) {
+                    items.push(media);
                 }
             }
             if items.is_empty() {

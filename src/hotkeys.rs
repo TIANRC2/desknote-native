@@ -8,10 +8,10 @@ use std::time::Duration;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    RegisterHotKey, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG, WM_HOTKEY,
+    GetForegroundWindow, GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY,
 };
 
 use crate::settings;
@@ -34,8 +34,29 @@ pub enum HotkeyCommand {
     Show,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hotkeys {
+    pub copy: String,
+    pub paste: String,
+    pub open: String,
+    pub show: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            copy: DEFAULT_COPY.to_string(),
+            paste: DEFAULT_PASTE.to_string(),
+            open: DEFAULT_OPEN.to_string(),
+            show: DEFAULT_SHOW.to_string(),
+        }
+    }
+}
+
 static COMMANDS: LazyLock<Mutex<Vec<HotkeyCommand>>> = LazyLock::new(Default::default);
 static COPY_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DESIRED: LazyLock<Mutex<Option<Hotkeys>>> = LazyLock::new(Default::default);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn take_commands() -> Vec<HotkeyCommand> {
     std::mem::take(&mut *COMMANDS.lock().unwrap())
@@ -70,44 +91,105 @@ pub fn copy_hotkey() -> String {
     setting("desknote.hotkey.copy", DEFAULT_COPY)
 }
 
-pub fn start(ctx: eframe::egui::Context) {
-    let copy = setting("desknote.hotkey.copy", DEFAULT_COPY);
-    let paste = setting("desknote.hotkey.paste", DEFAULT_PASTE);
-    let open = setting("desknote.hotkey.open", DEFAULT_OPEN);
-    let show = setting("desknote.hotkey.show", DEFAULT_SHOW);
-    std::thread::spawn(move || unsafe {
-        let ids = [
-            (COPY_ID, parse_hotkey(&copy), "复制", copy.as_str()),
-            (PASTE_ID, parse_hotkey(&paste), "粘贴", paste.as_str()),
-            (OPEN_ID, parse_hotkey(&open), "打开剪贴栏", open.as_str()),
-            (SHOW_ID, parse_hotkey(&show), "显示便笺", show.as_str()),
-        ];
-        for (id, parsed, label, text) in ids {
-            match parsed {
-                Some((modifiers, key)) => {
-                    if RegisterHotKey(None, id, modifiers, key).is_err() {
-                        eprintln!("hotkey {label} {text} failed to register");
-                    }
-                }
-                None => eprintln!("invalid hotkey {label}: {text}"),
+pub fn load() -> Hotkeys {
+    let map = settings::load();
+    let read = |key: &str, default: &str| {
+        map.get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+            .to_string()
+    };
+    Hotkeys {
+        copy: read("desknote.hotkey.copy", DEFAULT_COPY),
+        paste: read("desknote.hotkey.paste", DEFAULT_PASTE),
+        open: read("desknote.hotkey.open", DEFAULT_OPEN),
+        show: read("desknote.hotkey.show", DEFAULT_SHOW),
+    }
+}
+
+pub fn validate(hotkeys: &Hotkeys) -> Result<(), String> {
+    let values = [&hotkeys.copy, &hotkeys.paste, &hotkeys.open, &hotkeys.show];
+    for value in values {
+        if parse_hotkey(value).is_none() {
+            return Err(format!("无法识别快捷键：{value}"));
+        }
+    }
+    for i in 0..values.len() {
+        for j in i + 1..values.len() {
+            if values[i].eq_ignore_ascii_case(values[j]) {
+                return Err("快捷键不能重复".to_string());
             }
         }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message != WM_HOTKEY {
-                continue;
-            }
-            let command = match msg.wParam.0 as i32 {
-                COPY_ID => Some(HotkeyCommand::Copy),
-                PASTE_ID => Some(HotkeyCommand::Paste),
-                OPEN_ID => Some(HotkeyCommand::Open),
-                SHOW_ID => Some(HotkeyCommand::Show),
-                _ => None,
+    }
+    Ok(())
+}
+
+pub fn apply(hotkeys: Hotkeys) -> Result<(), String> {
+    validate(&hotkeys)?;
+    *DESIRED.lock().unwrap() = Some(hotkeys);
+    Ok(())
+}
+
+pub fn set_paused(paused: bool) {
+    PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub fn start(ctx: eframe::egui::Context) {
+    *DESIRED.lock().unwrap() = Some(load());
+    std::thread::spawn(move || unsafe {
+        let mut registered: Option<Hotkeys> = None;
+        loop {
+            let desired = if PAUSED.load(Ordering::SeqCst) {
+                None
+            } else {
+                DESIRED.lock().unwrap().clone()
             };
-            if let Some(command) = command {
-                push(command);
-                ctx.request_repaint();
+            if registered != desired {
+                let _ = UnregisterHotKey(None, COPY_ID);
+                let _ = UnregisterHotKey(None, PASTE_ID);
+                let _ = UnregisterHotKey(None, OPEN_ID);
+                let _ = UnregisterHotKey(None, SHOW_ID);
+                registered = None;
+                if let Some(wanted) = &desired {
+                    let entries = [
+                        (COPY_ID, wanted.copy.as_str(), "复制"),
+                        (PASTE_ID, wanted.paste.as_str(), "粘贴"),
+                        (OPEN_ID, wanted.open.as_str(), "打开剪贴栏"),
+                        (SHOW_ID, wanted.show.as_str(), "显示便笺"),
+                    ];
+                    for (id, value, label) in entries {
+                        match parse_hotkey(value) {
+                            Some((modifiers, key)) => {
+                                if RegisterHotKey(None, id, modifiers, key).is_err() {
+                                    eprintln!("hotkey {label} {value} failed to register");
+                                }
+                            }
+                            None => eprintln!("invalid hotkey {label}: {value}"),
+                        }
+                    }
+                    registered = Some(wanted.clone());
+                }
             }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message != WM_HOTKEY || PAUSED.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let command = match msg.wParam.0 as i32 {
+                    COPY_ID => Some(HotkeyCommand::Copy),
+                    PASTE_ID => Some(HotkeyCommand::Paste),
+                    OPEN_ID => Some(HotkeyCommand::Open),
+                    SHOW_ID => Some(HotkeyCommand::Show),
+                    _ => None,
+                };
+                if let Some(command) = command {
+                    push(command);
+                    ctx.request_repaint();
+                }
+            }
+            sleep(Duration::from_millis(25));
         }
     });
 }

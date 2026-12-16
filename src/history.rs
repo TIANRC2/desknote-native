@@ -76,6 +76,25 @@ pub fn clear() {
     HISTORY.lock().unwrap().clear();
 }
 
+pub fn referenced_keys() -> Vec<String> {
+    let mut keys = Vec::new();
+    for entry in entries() {
+        for src in &entry.images {
+            if let Some(key) = src.strip_prefix("attachment://") {
+                if crate::attachments::valid_key_text(key) {
+                    keys.push(key.to_string());
+                }
+            }
+        }
+        for file in &entry.files {
+            if crate::attachments::valid_key_text(&file.file) {
+                keys.push(file.file.clone());
+            }
+        }
+    }
+    keys
+}
+
 pub fn request_self_paste(entry: HistoryEntry) {
     *SELF_PASTE.lock().unwrap() = Some(entry);
 }

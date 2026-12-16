@@ -65,6 +65,28 @@ pub fn close_background() -> bool {
         .is_none_or(|value| value != "quit")
 }
 
+pub fn reference_attachments() -> bool {
+    load()
+        .get("desknote.attachmentMode")
+        .and_then(|value| value.as_str())
+        == Some("reference")
+}
+
+pub fn cache_dir() -> Option<PathBuf> {
+    let dir = load()
+        .get("desknote.cacheDir")?
+        .as_str()?
+        .trim()
+        .to_string();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+        .join("com.desknote.app")
+        .join("files")
+}
+
 pub fn save_dir() -> Option<PathBuf> {
     let dir = load()
         .get("desknote.saveDir")?
