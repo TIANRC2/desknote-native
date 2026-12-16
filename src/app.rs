@@ -12,7 +12,7 @@ use eframe::egui::{
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
-use egui_richedit::{Laid, Mark, ParagraphJob, RichEdit, Selection};
+use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, RichEdit, Selection};
 
 use crate::attachments::{
     media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
@@ -884,6 +884,46 @@ impl DesknoteApp {
         }
     }
 
+    fn copy_selection_now(&mut self, ui: &Ui) {
+        let Some(selection) = self.editor.selection().cloned() else {
+            return;
+        };
+        if selection.is_caret() {
+            return;
+        }
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (from, to) = if anchor <= focus {
+            (selection.anchor, selection.focus)
+        } else {
+            (selection.focus, selection.anchor)
+        };
+        let Some(text) = self.doc.selected_text(&from, &to) else {
+            return;
+        };
+        let Some(fragment) = self.doc.fragment(&from, &to) else {
+            return;
+        };
+        let Some(html) = self.doc.html(&fragment) else {
+            return;
+        };
+        crate::clipboard::SYSTEM_CLIPBOARD.put(ui.ctx(), &text, Some(&html));
+        self.message = Some("已复制".to_string());
+    }
+
+    fn paste_history_entry(&mut self, entry: &crate::history::HistoryEntry) {
+        let selection = self
+            .editor
+            .selection()
+            .cloned()
+            .unwrap_or_else(|| self.doc.caret_at_start());
+        if let Some(position) = self.doc.insert_html(&selection, &entry.html) {
+            self.editor.document_replaced();
+            self.editor.select(Selection::caret(position));
+            self.changed = true;
+        }
+    }
+
     fn run_action(&mut self, ui: &Ui, action: Action) {
         match action {
             Action::NewWindow => {
@@ -1103,7 +1143,15 @@ impl DesknoteApp {
             self.show_viewer(ui);
             return;
         }
-
+        let focused = self.editor.has_focus(ui.ctx());
+        if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
+            self.copy_selection_now(ui);
+        }
+        if focused {
+            if let Some(entry) = crate::history::take_self_paste() {
+                self.paste_history_entry(&entry);
+            }
+        }
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
         ui.input_mut(|input| {
@@ -1279,6 +1327,7 @@ pub struct NativeApp {
     next_window: u64,
     tray: Option<crate::tray::AppTray>,
     tray_init: bool,
+    hotkeys_started: bool,
     pending_tray_spawn: bool,
 }
 
@@ -1305,6 +1354,7 @@ impl NativeApp {
             next_window: 1,
             tray: None,
             tray_init: false,
+            hotkeys_started: false,
             pending_tray_spawn: false,
         }
     }
@@ -1375,6 +1425,29 @@ impl NativeApp {
         }
     }
 
+    fn process_hotkeys(&mut self, ctx: &egui::Context) {
+        for command in crate::hotkeys::take_commands() {
+            match command {
+                crate::hotkeys::HotkeyCommand::Show => Self::show_root(ctx),
+                crate::hotkeys::HotkeyCommand::Copy => ctx.request_repaint(),
+                crate::hotkeys::HotkeyCommand::Paste => {
+                    if crate::hotkeys::foreground_pid() == std::process::id() {
+                        if let Some(entry) = crate::history::latest() {
+                            crate::history::request_self_paste(entry);
+                        }
+                    } else {
+                        std::thread::spawn(|| {
+                            if let Err(error) = crate::history::deliver_to_foreground() {
+                                eprintln!("paste failed: {error}");
+                            }
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
     fn show_overview(&mut self, ctx: &egui::Context) {
         let Some((id, builder, mut overview)) = self.overview.take() else {
             return;
@@ -1405,7 +1478,12 @@ impl NativeApp {
 impl eframe::App for NativeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_tray(ctx);
+        if !self.hotkeys_started {
+            self.hotkeys_started = true;
+            crate::hotkeys::start(ctx.clone());
+        }
         self.process_tray(ctx);
+        self.process_hotkeys(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1463,6 +1541,10 @@ impl eframe::App for NativeApp {
             self.spawn_window(&ctx, None);
         }
         self.show_overview(&ctx);
+        // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
+        if crate::hotkeys::copy_requested() {
+            let _ = crate::hotkeys::take_copy();
+        }
     }
 }
 

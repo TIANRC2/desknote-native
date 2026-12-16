@@ -2,6 +2,8 @@ mod app;
 mod attachments;
 mod clipboard;
 mod document;
+mod history;
+mod hotkeys;
 mod overview;
 mod settings;
 mod tray;

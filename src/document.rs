@@ -247,6 +247,51 @@ impl NoteDoc {
         Some(Position::new(from.paragraph, from.offset + count))
     }
 
+    pub fn selected_text(
+        &self,
+        from: &Position<usize>,
+        to: &Position<usize>,
+    ) -> Option<String> {
+        let spans = spans(self, from, to)?;
+        let mut parts = Vec::with_capacity(spans.len());
+        for (p, range) in spans {
+            let mut line = String::new();
+            for cell in &self.paragraphs[p].cells[range] {
+                if let Cell::Text(c, _) = cell {
+                    line.push(*c);
+                }
+            }
+            parts.push(line);
+        }
+        Some(parts.join("\n"))
+    }
+
+    pub fn insert_html(
+        &mut self,
+        selection: &Selection<usize>,
+        html: &str,
+    ) -> Option<Position<usize>> {
+        let mut paragraphs = parse_html(html);
+        if paragraphs.is_empty() {
+            paragraphs.push(Paragraph::default());
+        }
+        let fragment = Fragment::new(paragraphs);
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (start, end) = if anchor <= focus {
+            (selection.anchor.clone(), selection.focus.clone())
+        } else {
+            (selection.focus.clone(), selection.anchor.clone())
+        };
+        let had_selection = start != end;
+        let at = if had_selection {
+            self.replace_cells(&start, &end, Vec::new(), true)?
+        } else {
+            start
+        };
+        self.paste_fragment(&at, &fragment, !had_selection)
+    }
+
     /// Insert an image/file node at the selection, replacing any selected text.
     pub fn insert_media(
         &mut self,
@@ -951,6 +996,25 @@ mod tests {
         );
         assert!(doc.undo());
         assert_eq!(doc.to_html(), "<p>ab<strong>cd</strong></p>");
+    }
+
+    #[test]
+    fn inserts_html_and_reads_selected_text() {
+        let mut doc = NoteDoc::from_html("<p><strong>ab</strong>cd</p>");
+        let sel = Selection::caret(Position::new(0, 4));
+        let pos = doc
+            .insert_html(&sel, "<p>X<strong>Y</strong></p><p>Z</p>")
+            .unwrap();
+        assert_eq!(pos, Position::new(1, 1));
+        assert_eq!(
+            doc.to_html(),
+            "<p><strong>ab</strong>cdX<strong>Y</strong></p><p>Z</p>"
+        );
+        assert!(doc.undo());
+        let text = doc
+            .selected_text(&Position::new(0, 1), &Position::new(0, 3))
+            .unwrap();
+        assert_eq!(text, "bc");
     }
 
     #[test]

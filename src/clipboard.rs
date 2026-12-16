@@ -49,6 +49,8 @@ impl Clipboard for SystemClipboard {
         let store = AttachmentStore::load();
         if let Err(error) = write_clipboard(&store, html, &text, &images, &files) {
             eprintln!("write clipboard failed: {error}");
+        } else {
+            crate::history::remember(html, &text, &images, &files);
         }
     }
 
@@ -85,12 +87,22 @@ pub fn write_clipboard(
     images: &[String],
     files: &[ClipFile],
 ) -> Result<(), String> {
-    let dir = clip_dir();
+    write_clipboard_in(store, &clip_dir(), html, text, images, files)
+}
+
+pub fn write_clipboard_in(
+    store: &AttachmentStore,
+    dir: &Path,
+    html: &str,
+    text: &str,
+    images: &[String],
+    files: &[ClipFile],
+) -> Result<(), String> {
     let needs_temp =
         !images.is_empty() || files.iter().any(|file| !crate::attachments::is_link_key(&file.file));
     let prepared = if needs_temp {
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).is_ok()
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).is_ok()
     } else {
         false
     };
@@ -98,12 +110,12 @@ pub fn write_clipboard(
         images
             .iter()
             .enumerate()
-            .map(|(index, src)| write_image(store, src, &dir, index))
+            .map(|(index, src)| write_image(store, src, dir, index))
             .collect()
     } else {
         vec![None; images.len()]
     };
-    let file_paths = write_files(store, files, prepared.then_some(dir.as_path()));
+    let file_paths = write_files(store, files, prepared.then_some(dir));
     write_formats(html, text, images, &image_paths, &file_paths)
 }
 
