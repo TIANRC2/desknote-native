@@ -8,6 +8,8 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "clip
 egui_richedit = "0.18"
 rfd = { version = "0.18", default-features = false }
 memmap2 = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+base64 = "0.22"
 serde_json = "1"
 
 [profile.release]

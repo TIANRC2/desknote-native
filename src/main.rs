@@ -1,4 +1,5 @@
 mod app;
+mod attachments;
 mod document;
 
 fn main() -> eframe::Result {

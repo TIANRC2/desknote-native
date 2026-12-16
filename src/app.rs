@@ -1,21 +1,32 @@
 //! Native Desknote window: toolbar, rich-text note area and HTML file I/O.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{
-    self, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Layout, Modifiers,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, TextFormat, Ui, ViewportCommand,
-};
 use eframe::egui::text::{LayoutJob, TextWrapping};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Event, FontData, FontDefinitions, FontFamily,
+    FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
+};
 use egui_richedit::{Laid, Mark, ParagraphJob, RichEdit, Selection};
 
+use crate::attachments::{media_from_color_image, media_from_path, AttachmentStore};
 use crate::document::{Cell, Marks, Media, NoteDoc};
 
 const UNTITLED: &str = "无标题便笺";
 const TEXT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 25.0;
+const IMAGE_BOX_W: f32 = 200.0;
+const IMAGE_BOX_H: f32 = 128.0;
+const FILE_BOX_H: f32 = 46.0;
+// Invisible unbreakable "MM" / "MMMMMMM" atoms reserve the media box in the text flow.
+const IMAGE_ATOM: &str = "MM";
+const IMAGE_ATOM_FONT: f32 = 105.0;
+const FILE_ATOM: &str = "MMMMMMM";
+const FILE_ATOM_FONT: f32 = 28.0;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -46,6 +57,8 @@ pub struct DesknoteApp {
     message: Option<String>,
     force_close: bool,
     changed: bool,
+    store: AttachmentStore,
+    textures: HashMap<String, Option<TextureHandle>>,
 }
 
 impl DesknoteApp {
@@ -62,7 +75,7 @@ impl DesknoteApp {
         let saved_html = doc.to_html();
         let mut editor = RichEdit::new(Id::unique("note-editor"));
         editor.select(doc.caret_at_start());
-        Self {
+        let mut app = Self {
             doc,
             editor,
             path: None,
@@ -74,7 +87,16 @@ impl DesknoteApp {
             message: None,
             force_close: false,
             changed: false,
+            store: AttachmentStore::load(),
+            textures: HashMap::new(),
+        };
+        if let Some(arg) = std::env::args_os().nth(1) {
+            let path = PathBuf::from(arg);
+            if path.is_file() {
+                app.load_note_path(&path);
+            }
         }
+        app
     }
 
     fn recompute_dirty(&mut self) {
@@ -82,6 +104,7 @@ impl DesknoteApp {
     }
 
     fn new_note(&mut self) {
+        self.textures.clear();
         self.doc = NoteDoc::empty();
         self.path = None;
         self.title = UNTITLED.to_string();
@@ -105,14 +128,19 @@ impl DesknoteApp {
         let Some(path) = dialog.pick_file() else {
             return;
         };
-        match fs::read_to_string(&path) {
+        self.load_note_path(&path);
+    }
+
+    fn load_note_path(&mut self, path: &Path) {
+        match fs::read_to_string(path) {
             Ok(html) => {
+                self.textures.clear();
                 self.doc = NoteDoc::from_html(&html);
                 self.title = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| UNTITLED.to_string());
-                self.path = Some(path);
+                self.path = Some(path.to_path_buf());
                 self.saved_html = self.doc.to_html();
                 self.saved_title = self.title.clone();
                 self.dirty = false;
@@ -213,6 +241,271 @@ impl DesknoteApp {
             }
         }
         changed
+    }
+
+    fn handle_media_events(&mut self, ui: &mut Ui) -> bool {
+        let mut pasted_images = Vec::new();
+        if self.editor.has_focus(ui.ctx()) {
+            ui.input_mut(|input| {
+                input.events.retain(|event| match event {
+                    Event::PasteImage(image) => {
+                        pasted_images.push(image.clone());
+                        false
+                    }
+                    _ => true,
+                });
+            });
+        }
+        let dropped = ui.input(|input| input.raw.dropped_files.clone());
+        if pasted_images.is_empty() && dropped.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for image in pasted_images {
+            match media_from_color_image(&self.store, &image) {
+                Ok(media) => changed |= self.insert_media(media),
+                Err(error) => self.message = Some(format!("粘贴图片失败：{error}")),
+            }
+        }
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if !path.is_file() {
+                continue;
+            }
+            match media_from_path(&self.store, &path) {
+                Ok(media) => changed |= self.insert_media(media),
+                Err(error) => self.message = Some(format!("导入文件失败：{error}")),
+            }
+        }
+        changed
+    }
+
+    fn insert_media(&mut self, media: Media) -> bool {
+        let selection = self
+            .editor
+            .selection()
+            .cloned()
+            .unwrap_or_else(|| self.doc.caret_at_start());
+        let Some(position) = self.doc.insert_media(&selection, media) else {
+            return false;
+        };
+        self.editor.document_replaced();
+        self.editor.select(Selection::caret(position));
+        true
+    }
+
+    fn image_texture(&mut self, ctx: &egui::Context, src: &str) -> Option<TextureHandle> {
+        if !self.textures.contains_key(src) {
+            let scale = ctx.pixels_per_point().clamp(1.0, 2.0);
+            let max_w = (IMAGE_BOX_W * scale).round() as u32;
+            let max_h = (IMAGE_BOX_H * scale).round() as u32;
+            let handle = self
+                .store
+                .load_thumbnail(src, max_w, max_h)
+                .map(|(image, size)| {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                    ctx.load_texture(src.to_string(), color, TextureOptions::LINEAR)
+                });
+            self.textures.insert(src.to_string(), handle);
+        }
+        self.textures.get(src).cloned().flatten()
+    }
+
+    fn draw_paragraph(&mut self, ui: &mut Ui, index: usize, width: f32, ink: Color32) {
+        let cells: Vec<Cell> = self
+            .doc
+            .paragraph_cells(index)
+            .unwrap_or(&[])
+            .to_vec();
+        let mut job = ParagraphJob::new(LayoutJob {
+            wrap: TextWrapping {
+                max_width: width,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut media_cells: Vec<(usize, Media)> = Vec::new();
+        let mut i = 0;
+        while i < cells.len() {
+            match &cells[i] {
+                Cell::Media(media) => {
+                    media_cells.push((i, media.clone()));
+                    match media {
+                        Media::Image { .. } => job.atom(
+                            IMAGE_ATOM,
+                            1,
+                            atom_format(IMAGE_ATOM_FONT, IMAGE_BOX_H),
+                        ),
+                        Media::File { .. } => job.atom(
+                            FILE_ATOM,
+                            1,
+                            atom_format(FILE_ATOM_FONT, FILE_BOX_H),
+                        ),
+                    }
+                    i += 1;
+                }
+                Cell::Text(_, marks) => {
+                    let marks = *marks;
+                    let mut run = String::new();
+                    while i < cells.len() {
+                        match &cells[i] {
+                            Cell::Text(c, m) if *m == marks => {
+                                run.push(*c);
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    job.text(&run, text_format(marks, ink));
+                }
+            }
+        }
+        if job.is_empty() {
+            job.atom(" ", 0, text_format(Marks::default(), ink));
+        }
+        let (job, map) = job.into_parts();
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let height = galley.size().y.max(LINE_HEIGHT);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
+        let origin = rect.min;
+        let atom_rects: Vec<(Rect, Media, usize)> = media_cells
+            .into_iter()
+            .filter_map(|(offset, media)| {
+                let start = map.to_galley(offset);
+                let end = map.to_galley(offset + 1);
+                galley_range_rect(&galley, start, end)
+                    .map(|r| (r.translate(origin.to_vec2()), media, offset))
+            })
+            .collect();
+        let laid = Laid {
+            galley,
+            map,
+            origin,
+        };
+        self.editor.paragraph(ui, &response, &index, laid);
+        let selection = self.editor.selection().cloned();
+        for (atom_rect, media, offset) in atom_rects {
+            self.paint_media(ui, atom_rect, &media, index, offset, selection.as_ref());
+        }
+    }
+
+    fn paint_media(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        media: &Media,
+        paragraph: usize,
+        offset: usize,
+        selection: Option<&Selection<usize>>,
+    ) {
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter();
+        let selected = selection.is_some_and(|sel| position_selected(sel, paragraph, offset));
+        match media {
+            Media::Image { src, alt } => {
+                let background = Color32::from_rgb(244, 244, 246);
+                painter.rect_filled(rect, CornerRadius::same(6), background);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, Color32::from_black_alpha(18)),
+                    StrokeKind::Inside,
+                );
+                let inner = rect.shrink(3.0);
+                if let Some(texture) = self.image_texture(&ctx, src) {
+                    let [tw, th] = texture.size();
+                    if tw > 0 && th > 0 {
+                        let scale = (inner.width() / tw as f32).min(inner.height() / th as f32);
+                        let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
+                        let image_rect = Rect::from_center_size(inner.center(), size);
+                        painter.image(
+                            texture.id(),
+                            image_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                } else {
+                    let label = if alt.is_empty() {
+                        "图片无法加载"
+                    } else {
+                        alt.as_str()
+                    };
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(13.0),
+                        Color32::from_gray(110),
+                    );
+                }
+                if selected {
+                    painter.rect_stroke(
+                        rect.expand(1.0),
+                        CornerRadius::same(7),
+                        Stroke::new(2.0, Color32::from_rgb(11, 99, 246)),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+            Media::File { name, size, .. } => {
+                let card = rect.shrink(2.0);
+                painter.rect_filled(card, CornerRadius::same(6), Color32::from_rgb(245, 246, 248));
+                painter.rect_stroke(
+                    card,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, Color32::from_rgb(224, 226, 232)),
+                    StrokeKind::Inside,
+                );
+                let badge_width = 34.0_f32.min((card.width() * 0.28).max(20.0));
+                let badge = Rect::from_min_size(
+                    card.min + egui::vec2(4.0, 4.0),
+                    egui::vec2(badge_width, (card.height() - 8.0).max(12.0)),
+                );
+                painter.rect_filled(
+                    badge,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(11, 99, 246),
+                );
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_uppercase())
+                    .unwrap_or_else(|| "FILE".to_string());
+                let ext: String = ext.chars().take(4).collect();
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    ext,
+                    FontId::proportional(10.0),
+                    Color32::WHITE,
+                );
+                let text_x = badge.max.x + 8.0;
+                let max_width = (card.max.x - text_x - 8.0).max(16.0);
+                let name_galley = fit_text(
+                    painter,
+                    name,
+                    max_width,
+                    FontId::proportional(13.0),
+                    Color32::from_rgb(32, 33, 36),
+                );
+                painter.galley(
+                    Pos2::new(text_x, card.min.y + 4.0),
+                    name_galley,
+                    Color32::from_rgb(32, 33, 36),
+                );
+                painter.text(
+                    Pos2::new(text_x, card.max.y - 3.0),
+                    Align2::LEFT_BOTTOM,
+                    format_size(*size),
+                    FontId::proportional(11.0),
+                    Color32::from_gray(120),
+                );
+            }
+        }
     }
 
     fn run_action(&mut self, ui: &Ui, action: Action) {
@@ -330,6 +623,10 @@ impl eframe::App for DesknoteApp {
             }
         });
 
+        if self.handle_media_events(ui) {
+            self.changed = true;
+        }
+
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -428,56 +725,7 @@ impl eframe::App for DesknoteApp {
                             let width = (ui.available_width() - 24.0).max(120.0);
                             let count = self.doc.paragraph_count();
                             for index in 0..count {
-                                let mut job = ParagraphJob::new(LayoutJob {
-                                    wrap: TextWrapping {
-                                        max_width: width,
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                });
-                                let cells = self
-                                    .doc
-                                    .paragraph_cells(index)
-                                    .unwrap_or(&[]);
-                                let mut i = 0;
-                                while i < cells.len() {
-                                    match &cells[i] {
-                                        Cell::Media(media) => {
-                                            job.atom(&media.label(), 1, media_format(media));
-                                            i += 1;
-                                        }
-                                        Cell::Text(_, marks) => {
-                                            let marks = *marks;
-                                            let mut run = String::new();
-                                            while i < cells.len() {
-                                                match &cells[i] {
-                                                    Cell::Text(c, m) if *m == marks => {
-                                                        run.push(*c);
-                                                        i += 1;
-                                                    }
-                                                    _ => break,
-                                                }
-                                            }
-                                            job.text(&run, text_format(marks, ink));
-                                        }
-                                    }
-                                }
-                                if job.is_empty() {
-                                    job.atom(" ", 0, text_format(Marks::default(), ink));
-                                }
-                                let (job, map) = job.into_parts();
-                                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                                let height = galley.size().y.max(LINE_HEIGHT);
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(width, height),
-                                    Sense::click_and_drag(),
-                                );
-                                let laid = Laid {
-                                    galley,
-                                    map,
-                                    origin: rect.min,
-                                };
-                                self.editor.paragraph(ui, &response, &index, laid);
+                                self.draw_paragraph(ui, index, width, ink);
                                 ui.add_space(4.0);
                             }
                             ui.add_space(80.0);
@@ -515,16 +763,85 @@ fn text_format(marks: Marks, ink: Color32) -> TextFormat {
     format
 }
 
-fn media_format(media: &Media) -> TextFormat {
-    let ink = match media {
-        Media::Image { .. } => Color32::from_rgb(11, 99, 246),
-        Media::File { .. } => Color32::from_rgb(70, 70, 76),
-    };
-    let mut format = TextFormat::simple(FontId::new(TEXT_SIZE, FontFamily::Proportional), ink);
-    format.line_height = Some(LINE_HEIGHT);
-    format.background = Color32::from_rgb(238, 240, 244);
-    format.expand_bg = 2.0;
+fn atom_format(font_size: f32, line_height: f32) -> TextFormat {
+    let mut format = TextFormat::simple(
+        FontId::new(font_size, FontFamily::Proportional),
+        Color32::TRANSPARENT,
+    );
+    format.line_height = Some(line_height);
     format
+}
+
+fn galley_range_rect(galley: &egui::Galley, start: usize, end: usize) -> Option<Rect> {
+    let mut chars = 0usize;
+    let mut result: Option<Rect> = None;
+    for placed in &galley.rows {
+        let row_len = placed.glyphs.len();
+        let row_start = chars;
+        let row_end = chars + row_len;
+        if row_len > 0 && row_end > start && row_start < end {
+            let local_start = start.saturating_sub(row_start).min(row_len);
+            let local_end = end.saturating_sub(row_start).min(row_len);
+            if local_start < local_end {
+                let first = &placed.glyphs[local_start];
+                let last = &placed.glyphs[local_end - 1];
+                let x0 = placed.pos.x + first.pos.x;
+                let x1 = placed.pos.x + last.pos.x + last.advance_width;
+                let y0 = placed.pos.y;
+                let y1 = placed.pos.y + placed.row.size.y;
+                let rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                result = Some(result.map_or(rect, |old| old.union(rect)));
+            }
+        }
+        if row_end >= end {
+            break;
+        }
+        chars = row_end + if placed.ends_with_newline { 1 } else { 0 };
+    }
+    result
+}
+
+fn position_selected(selection: &Selection<usize>, paragraph: usize, offset: usize) -> bool {
+    if selection.is_caret() {
+        return false;
+    }
+    let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+    let focus = (selection.focus.paragraph, selection.focus.offset);
+    let (low, high) = if anchor <= focus {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    let pos = (paragraph, offset);
+    low <= pos && pos < high
+}
+
+fn fit_text(
+    painter: &egui::Painter,
+    text: &str,
+    max_width: f32,
+    font: FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let mut shown = text.to_string();
+    loop {
+        let galley = painter.layout_no_wrap(shown.clone(), font.clone(), color);
+        if galley.size().x <= max_width || shown.chars().count() <= 1 {
+            return galley;
+        }
+        let count = shown.trim_end_matches('…').chars().count().saturating_sub(1);
+        shown = format!("{}…", text.chars().take(count).collect::<String>());
+    }
+}
+
+fn format_size(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {

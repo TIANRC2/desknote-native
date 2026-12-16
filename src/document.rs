@@ -65,22 +65,6 @@ pub enum Media {
     },
 }
 
-impl Media {
-    /// One-character stand-in shown in the text editor.
-    pub fn label(&self) -> String {
-        match self {
-            Media::Image { alt, .. } => {
-                if alt.is_empty() {
-                    "[图片]".to_string()
-                } else {
-                    format!("[图片] {alt}")
-                }
-            }
-            Media::File { name, .. } => format!("[附件] {name}"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
     Text(char, Marks),
@@ -229,6 +213,56 @@ impl NoteDoc {
     pub fn caret_at_start(&self) -> Selection<usize> {
         Selection::caret(Position::new(0, 0))
     }
+
+    fn replace_cells(
+        &mut self,
+        from: &Position<usize>,
+        to: &Position<usize>,
+        inserted: Vec<Cell>,
+        new_step: bool,
+    ) -> Option<Position<usize>> {
+        if from.paragraph > to.paragraph {
+            return None;
+        }
+        let tail = {
+            let last = self.paragraphs.get(to.paragraph)?;
+            if to.offset > last.len() {
+                return None;
+            }
+            last.cells[to.offset..].to_vec()
+        };
+        let first_len = self.paragraphs.get(from.paragraph)?.len();
+        if from.offset > first_len {
+            return None;
+        }
+        if new_step {
+            self.snapshot();
+        }
+        let count = inserted.len();
+        let first = &mut self.paragraphs[from.paragraph];
+        first.cells.truncate(from.offset);
+        first.cells.extend(inserted);
+        first.cells.extend(tail);
+        self.paragraphs.drain(from.paragraph + 1..=to.paragraph);
+        Some(Position::new(from.paragraph, from.offset + count))
+    }
+
+    /// Insert an image/file node at the selection, replacing any selected text.
+    pub fn insert_media(
+        &mut self,
+        selection: &Selection<usize>,
+        media: Media,
+    ) -> Option<Position<usize>> {
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (start, end) = if anchor <= focus {
+            (selection.anchor.clone(), selection.focus.clone())
+        } else {
+            (selection.focus.clone(), selection.anchor.clone())
+        };
+        let _ = (anchor, focus);
+        self.replace_cells(&start, &end, vec![Cell::Media(media)], true)
+    }
 }
 
 impl Model for NoteDoc {
@@ -343,16 +377,6 @@ impl Model for NoteDoc {
     fn apply(&mut self, edit: Edit<'_, usize>, new_step: bool) -> Option<Position<usize>> {
         match edit {
             Edit::Replace { from, to, text } => {
-                if from.paragraph > to.paragraph {
-                    return None;
-                }
-                let tail = {
-                    let last = self.paragraphs.get(to.paragraph)?;
-                    if to.offset > last.len() {
-                        return None;
-                    }
-                    last.cells[to.offset..].to_vec()
-                };
                 let marks = {
                     let first = self.paragraphs.get(from.paragraph)?;
                     if from.offset > first.len() {
@@ -360,19 +384,8 @@ impl Model for NoteDoc {
                     }
                     first.marks_before(from.offset)
                 };
-                if new_step {
-                    self.snapshot();
-                }
-                let inserted: Vec<Cell> =
-                    text.chars().map(|c| Cell::Text(c, marks)).collect();
-                let count = inserted.len();
-                let first = &mut self.paragraphs[from.paragraph];
-                first.cells.truncate(from.offset);
-                first.cells.extend(inserted);
-                first.cells.extend(tail);
-                self.paragraphs
-                    .drain(from.paragraph + 1..=to.paragraph);
-                Some(Position::new(from.paragraph, from.offset + count))
+                let inserted: Vec<Cell> = text.chars().map(|c| Cell::Text(c, marks)).collect();
+                self.replace_cells(&from, &to, inserted, new_step)
             }
             Edit::Split { at } => {
                 let offset = {
@@ -917,6 +930,27 @@ mod tests {
             doc.to_html(),
             "<p><strong>abb</strong></p><p>c</p><p>cd</p>"
         );
+    }
+
+    #[test]
+    fn inserts_media_replacing_selection() {
+        let mut doc = NoteDoc::from_html("<p>ab<strong>cd</strong></p>");
+        let selection = Selection {
+            anchor: Position::new(0, 1),
+            focus: Position::new(0, 3),
+        };
+        let media = Media::Image {
+            src: "attachment://0123456789abcdef".to_string(),
+            alt: String::new(),
+        };
+        let pos = doc.insert_media(&selection, media).unwrap();
+        assert_eq!(pos, Position::new(0, 2));
+        assert_eq!(
+            doc.to_html(),
+            "<p>a<img src=\"attachment://0123456789abcdef\"><strong>d</strong></p>"
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.to_html(), "<p>ab<strong>cd</strong></p>");
     }
 
     #[test]
