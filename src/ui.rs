@@ -73,6 +73,7 @@ pub enum Icon {
     File,
     Refresh,
     Note,
+    Download,
 }
 
 fn line(painter: &Painter, a: Pos2, b: Pos2, color: Color32, width: f32) {
@@ -281,6 +282,11 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             painter.add(Shape::line(points, Stroke::new(width, color)));
             polyline(painter, &[(13.3, 2.5), (13.3, 5.8), (10.0, 5.8)], &m, color, width);
         }
+        Icon::Download => {
+            line(painter, m(8.0, 2.5), m(8.0, 9.5), color, width);
+            polyline(painter, &[(5.0, 6.5), (8.0, 9.5), (11.0, 6.5)], &m, color, width);
+            line(painter, m(3.0, 12.5), m(13.0, 12.5), color, width);
+        }
         Icon::Note => {
             let s24 = size / 24.0;
             let n = |x: f32, y: f32| pos2(center.x + (x - 12.0) * s24, center.y + (y - 12.0) * s24);
@@ -313,6 +319,7 @@ pub enum CircleStyle {
     Glass,
     Red,
     Blue,
+    Yellow,
 }
 
 /// Circular icon button (36px in the top bar, 28px in the clipboard panel).
@@ -355,6 +362,13 @@ pub fn circle_button(
                 (FILL_BLUE, Color32::TRANSPARENT, Color32::WHITE)
             }
         }
+        CircleStyle::Yellow => {
+            if hovered {
+                (Color32::from_rgb(255, 225, 77), Color32::TRANSPARENT, Color32::from_rgb(0x3a, 0x2b, 0x00))
+            } else {
+                (Color32::from_rgb(255, 214, 10), Color32::TRANSPARENT, Color32::from_rgb(0x3a, 0x2b, 0x00))
+            }
+        }
     };
     if enabled {
         card_shadow(&painter, rect, corner);
@@ -393,6 +407,7 @@ pub enum PillStyle {
     Filled,
     Destructive,
     BlueTint,
+    Yellow,
 }
 
 /// Pill-shaped text button (modal footer, overview actions, settings rows).
@@ -448,6 +463,15 @@ pub fn pill_button(
                 (alpha(ACCENT, 40), alpha(ACCENT, 70), ACCENT)
             } else {
                 (alpha(ACCENT, 26), alpha(ACCENT, 56), ACCENT)
+            }
+        }
+        PillStyle::Yellow => {
+            if pressed {
+                (Color32::from_rgb(240, 196, 0), Color32::TRANSPARENT, Color32::from_rgb(0x3a, 0x2b, 0x00))
+            } else if hovered {
+                (Color32::from_rgb(255, 225, 77), Color32::TRANSPARENT, Color32::from_rgb(0x3a, 0x2b, 0x00))
+            } else {
+                (Color32::from_rgb(255, 214, 10), Color32::TRANSPARENT, Color32::from_rgb(0x3a, 0x2b, 0x00))
             }
         }
     };

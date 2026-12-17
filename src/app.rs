@@ -28,6 +28,7 @@ use crate::document::{
 };
 use crate::overview::{Overview, OverviewAction};
 use crate::settings;
+use crate::update;
 use crate::ui::{self, Icon, PillStyle};
 
 const UNTITLED: &str = "无标题便笺";
@@ -43,6 +44,7 @@ enum PopupKind {
     TopMore,
     EditorMenu,
     FileMenu(Media),
+    UpdateDock,
 }
 
 struct PopupState {
@@ -97,6 +99,7 @@ enum Action {
 enum Pending {
     Open,
     Close,
+    UpdateInstall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,6 +359,7 @@ pub struct DesknoteApp {
     new_window_request: bool,
     open_overview_request: bool,
     should_close: bool,
+    install_request: bool,
     instance_id: u64,
     settings_open: bool,
     settings_save_dir: String,
@@ -431,6 +435,7 @@ impl DesknoteApp {
             new_window_request: false,
             open_overview_request: false,
             should_close: false,
+            install_request: false,
             instance_id,
             settings_open: false,
             settings_save_dir: String::new(),
@@ -489,6 +494,10 @@ impl DesknoteApp {
 
     fn take_open_overview_request(&mut self) -> bool {
         std::mem::take(&mut self.open_overview_request)
+    }
+
+    fn take_install_request(&mut self) -> bool {
+        std::mem::take(&mut self.install_request)
     }
 
     pub fn note_path(&self) -> Option<&Path> {
@@ -2540,6 +2549,10 @@ impl DesknoteApp {
         let mut pick_cache = false;
         let mut reset_cache = false;
         let mut cleanup = false;
+        let mut update_check = false;
+        let mut update_download = false;
+        let mut update_install = false;
+        let update_state = update::snapshot();
         let recording = self.recording_hotkey;
         let labels = ["复制到剪贴板", "粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
         let values = [
@@ -2934,13 +2947,75 @@ impl DesknoteApp {
                                 ui.add_space(22.0);
                                 settings_title(ui, content_w, "关于");
                                 let row = settings_row(ui, content_w, 46.0, true, "版本", None);
-                                ui.painter().text(
-                                    pos2(row.max.x, row.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    env!("CARGO_PKG_VERSION"),
-                                    FontId::proportional(13.0),
-                                    ui::INK2,
-                                );
+                                if update::configured() {
+                                    let update_label = match update_state.phase {
+                                        update::Phase::Downloading => {
+                                            format!("下载中 {}%", update_state.percent)
+                                        }
+                                        update::Phase::Checking => "检查中…".to_string(),
+                                        update::Phase::Available => "下载更新".to_string(),
+                                        update::Phase::Ready => "重启以更新".to_string(),
+                                        update::Phase::Idle => "检查更新".to_string(),
+                                    };
+                                    let button_w = (ui::text_width(
+                                        ui,
+                                        &update_label,
+                                        FontId::proportional(13.0),
+                                    ) + 30.0)
+                                        .max(84.0);
+                                    let button_rect = Rect::from_min_size(
+                                        pos2(row.max.x - button_w, row.center().y - 16.0),
+                                        egui::vec2(button_w, 32.0),
+                                    );
+                                    let update_enabled = !matches!(
+                                        update_state.phase,
+                                        update::Phase::Checking | update::Phase::Downloading
+                                    );
+                                    if ui::pill_button(
+                                        ui,
+                                        Id::unique(("settings-update", self.instance_id)),
+                                        button_rect,
+                                        &update_label,
+                                        PillStyle::Glass,
+                                        update_enabled,
+                                    )
+                                    .clicked()
+                                    {
+                                        match update_state.phase {
+                                            update::Phase::Available => update_download = true,
+                                            update::Phase::Ready => update_install = true,
+                                            update::Phase::Idle => update_check = true,
+                                            _ => {}
+                                        }
+                                    }
+                                    ui.painter().text(
+                                        pos2(button_rect.min.x - 12.0, row.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        env!("CARGO_PKG_VERSION"),
+                                        FontId::proportional(13.0),
+                                        ui::INK2,
+                                    );
+                                    if let Some(error) = &update_state.error {
+                                        settings_error(ui, content_w, error);
+                                    } else if let Some(version) = &update_state.version {
+                                        let text = if update_state.phase == update::Phase::Ready {
+                                            format!("新版本 {version} 已下载，重启后完成更新")
+                                        } else {
+                                            format!("发现新版本 {version}")
+                                        };
+                                        settings_note(ui, content_w, &text);
+                                    } else if update_state.checked {
+                                        settings_note(ui, content_w, "已是最新版本");
+                                    }
+                                } else {
+                                    ui.painter().text(
+                                        pos2(row.max.x, row.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        env!("CARGO_PKG_VERSION"),
+                                        FontId::proportional(13.0),
+                                        ui::INK2,
+                                    );
+                                }
                                 ui.add_space(28.0);
                             });
                         });
@@ -3039,6 +3114,15 @@ impl DesknoteApp {
                 Err(error) => self.settings_error = Some(error),
             }
         }
+        if update_check {
+            update::check();
+        }
+        if update_download {
+            update::download();
+        }
+        if update_install {
+            self.install_request = true;
+        }
         if close {
             self.stop_hotkey_recording();
             self.settings_open = false;
@@ -3108,19 +3192,40 @@ impl DesknoteApp {
                     }
                 }
             }
-            Pending::Close => {
-                let choice = ui::confirm_modal(
-                    &ctx,
-                    Id::unique(("unsaved-confirm", self.instance_id)),
-                    "内容尚未保存",
-                    "便笺里还有未保存的内容，要先保存吗？",
-                    &[
-                        ("取消", PillStyle::Glass),
-                        ("不保存", PillStyle::Destructive),
-                        ("保存并关闭", PillStyle::Filled),
-                    ],
-                    false,
-                );
+            Pending::Close | Pending::UpdateInstall => {
+                let updating = pending == Pending::UpdateInstall;
+                let body = if updating {
+                    "更新会重启应用，未保存的内容会丢失。要先保存吗？"
+                } else {
+                    "便笺里还有未保存的内容，要先保存吗？"
+                };
+                let choice = if updating {
+                    ui::confirm_modal(
+                        &ctx,
+                        Id::unique(("unsaved-confirm", self.instance_id)),
+                        "内容尚未保存",
+                        body,
+                        &[
+                            ("取消", PillStyle::Glass),
+                            ("不保存并更新", PillStyle::Destructive),
+                            ("保存并更新", PillStyle::Filled),
+                        ],
+                        false,
+                    )
+                } else {
+                    ui::confirm_modal(
+                        &ctx,
+                        Id::unique(("unsaved-confirm", self.instance_id)),
+                        "内容尚未保存",
+                        body,
+                        &[
+                            ("取消", PillStyle::Glass),
+                            ("不保存", PillStyle::Destructive),
+                            ("保存并关闭", PillStyle::Filled),
+                        ],
+                        false,
+                    )
+                };
                 if let Some(index) = choice {
                     self.confirm = None;
                     if self.quit_requested {
@@ -3159,6 +3264,99 @@ impl DesknoteApp {
 }
 
 impl DesknoteApp {
+    fn show_update_dock(&mut self, ui: &Ui) {
+        let state = update::snapshot();
+        if state.phase != update::Phase::Available
+            && matches!(
+                self.popup.as_ref().map(|popup| &popup.kind),
+                Some(PopupKind::UpdateDock)
+            )
+        {
+            self.popup = None;
+        }
+        let mut clicked_available = false;
+        let mut clicked_restart = false;
+        let area = egui::Area::new(Id::unique(("update-dock", self.instance_id)))
+            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -14.0])
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| match state.phase {
+                update::Phase::Available => {
+                    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                    if ui::circle_button(
+                        ui,
+                        Id::unique(("update-dock-btn", self.instance_id)),
+                        rect,
+                        Icon::Download,
+                        ui::CircleStyle::Yellow,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        clicked_available = true;
+                    }
+                    rect
+                }
+                update::Phase::Downloading => {
+                    let label = format!("下载中：{}%", state.percent);
+                    let font = FontId::proportional(12.5);
+                    let width = (ui::text_width(ui, &label, font.clone()) + 28.0).max(132.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+                    let painter = ui.painter().clone();
+                    ui::card_shadow(&painter, rect, 16.0);
+                    painter.rect_filled(rect, ui::radius(16.0), Color32::from_rgb(255, 214, 10));
+                    let fill = rect.width() * state.percent as f32 / 100.0;
+                    if fill > 0.0 {
+                        painter.with_clip_rect(rect).rect_filled(
+                            Rect::from_min_size(rect.min, vec2(fill, rect.height())),
+                            CornerRadius::ZERO,
+                            Color32::from_rgb(232, 174, 0),
+                        );
+                    }
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        font,
+                        Color32::from_rgb(0x3a, 0x2b, 0x00),
+                    );
+                    rect
+                }
+                update::Phase::Ready => {
+                    let label = "重启以更新";
+                    let font = FontId::proportional(13.0);
+                    let width = (ui::text_width(ui, label, font) + 28.0).max(132.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+                    if ui::pill_button(
+                        ui,
+                        Id::unique(("update-dock-restart", self.instance_id)),
+                        rect,
+                        label,
+                        PillStyle::Yellow,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        clicked_restart = true;
+                    }
+                    rect
+                }
+                _ => Rect::NOTHING,
+            });
+        if clicked_restart {
+            self.install_request = true;
+        }
+        if clicked_available {
+            const MENU_W: f32 = 160.0;
+            const MENU_H: f32 = 125.0;
+            let button = area.inner;
+            self.popup = Some(PopupState {
+                pos: pos2(button.max.x - MENU_W, button.min.y - 6.0 - MENU_H),
+                kind: PopupKind::UpdateDock,
+                opened: ui.input(|input| input.time),
+            });
+        }
+    }
+
     fn show_topbar(
         &mut self,
         ui: &mut Ui,
@@ -3921,6 +4119,19 @@ impl DesknoteApp {
             }
         }
 
+        let dock_blocked = self.collapsed
+            || self.settings_open
+            || self.confirm.is_some()
+            || self.delete_confirm
+            || self.viewer.is_some()
+            || self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| !matches!(&popup.kind, PopupKind::UpdateDock));
+        if !dock_blocked {
+            self.show_update_dock(ui);
+        }
+
         // Popup menu (topbar more / editor context / file chip context)
         if let Some(popup) = self.popup.take() {
             let has_selection = self
@@ -3966,6 +4177,33 @@ impl DesknoteApp {
                         }),
                     ],
                     210.0,
+                ),
+                PopupKind::UpdateDock => (
+                    vec![
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "新版本可用".to_string(),
+                            hint: None,
+                            icon: None,
+                            destructive: false,
+                            enabled: false,
+                        }),
+                        ui::MenuRow::Separator,
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "更新".to_string(),
+                            hint: None,
+                            icon: None,
+                            destructive: false,
+                            enabled: true,
+                        }),
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "忽略".to_string(),
+                            hint: None,
+                            icon: None,
+                            destructive: false,
+                            enabled: true,
+                        }),
+                    ],
+                    160.0,
                 ),
                 PopupKind::FileMenu(_) => (
                     vec![
@@ -4019,6 +4257,11 @@ impl DesknoteApp {
                 }
                 ui::MenuOutcome::Chosen(index) => match &popup.kind {
                     PopupKind::TopMore => actions.push(Action::OpenSettings),
+                    PopupKind::UpdateDock => match index {
+                        2 => update::download(),
+                        3 => update::ignore(),
+                        _ => {}
+                    },
                     PopupKind::EditorMenu => match index {
                         0 => actions.push(Action::Cut),
                         1 => actions.push(Action::Copy),
@@ -4070,6 +4313,7 @@ pub struct NativeApp {
     hide_on_start: bool,
     icon: Option<egui::IconData>,
     quit_active: bool,
+    quit_install: bool,
     quit_queue: Vec<u64>,
 }
 
@@ -4080,6 +4324,7 @@ impl NativeApp {
         crate::instance::set_context(ctx.clone());
         crate::deletepaste::set_context(ctx.clone());
         crate::hud::start(ctx);
+        update::start(ctx.clone());
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = Color32::WHITE;
         visuals.window_fill = Color32::WHITE;
@@ -4121,6 +4366,7 @@ impl NativeApp {
             hide_on_start: autostart,
             icon,
             quit_active: false,
+            quit_install: false,
             quit_queue: Vec::new(),
         }
     }
@@ -4209,9 +4455,21 @@ impl NativeApp {
     }
 
     fn start_quit(&mut self, ctx: &egui::Context) {
+        self.begin_quit(ctx, false);
+    }
+
+    fn start_update_install(&mut self, ctx: &egui::Context) {
+        if self.quit_active || update::snapshot().phase != update::Phase::Ready {
+            return;
+        }
+        self.begin_quit(ctx, true);
+    }
+
+    fn begin_quit(&mut self, ctx: &egui::Context, install: bool) {
         if self.quit_active {
             return;
         }
+        self.quit_install = install;
         let root_id = self.windows[0].2.instance_id();
         let mut ids: Vec<u64> = self
             .windows
@@ -4256,7 +4514,11 @@ impl NativeApp {
                 let viewport = self.windows[index].0;
                 let window = &mut self.windows[index].2;
                 window.quit_requested = true;
-                window.confirm = Some(Pending::Close);
+                window.confirm = Some(if self.quit_install {
+                    Pending::UpdateInstall
+                } else {
+                    Pending::Close
+                });
                 window.quit_outcome = None;
                 ctx.send_viewport_cmd_to(viewport, ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
@@ -4274,11 +4536,36 @@ impl NativeApp {
             }
             self.quit_queue.remove(0);
             if is_root {
+                if self.quit_install {
+                    self.launch_update_install(ctx);
+                    return;
+                }
                 let viewport = self.windows[index].0;
                 ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
                 self.quit_active = false;
                 return;
             }
+            ctx.request_repaint();
+        }
+    }
+
+    fn launch_update_install(&mut self, ctx: &egui::Context) {
+        self.quit_active = false;
+        self.quit_install = false;
+        if let Err(error) = update::install() {
+            for (_, _, window) in &mut self.windows {
+                window.quit_requested = false;
+                window.quit_outcome = None;
+                window.confirm = None;
+                window.force_close = false;
+                window.should_close = false;
+            }
+            let message = format!("安装更新失败：{error}");
+            if let Some((_, _, root)) = self.windows.first_mut() {
+                root.message = Some(message.clone());
+                root.last_message = None;
+            }
+            crate::hud::status(&message);
             ctx.request_repaint();
         }
     }
@@ -4304,11 +4591,15 @@ impl NativeApp {
         match outcome {
             QuitOutcome::Cancel => {
                 self.quit_active = false;
+                self.quit_install = false;
                 self.quit_queue.clear();
                 for (_, _, window) in &mut self.windows {
                     window.quit_requested = false;
                     window.quit_outcome = None;
-                    if window.confirm == Some(Pending::Close) {
+                    if window
+                        .confirm
+                        .is_some_and(|pending| matches!(pending, Pending::Close | Pending::UpdateInstall))
+                    {
                         window.confirm = None;
                     }
                 }
@@ -4322,6 +4613,10 @@ impl NativeApp {
                 window.dirty = false;
                 self.quit_queue.remove(0);
                 if is_root {
+                    if self.quit_install {
+                        self.launch_update_install(ctx);
+                        return;
+                    }
                     let viewport = self.windows[index].0;
                     ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
                     self.quit_active = false;
@@ -4531,10 +4826,14 @@ impl eframe::App for NativeApp {
         let mut spawn = usize::from(self.pending_tray_spawn);
         self.pending_tray_spawn = false;
         let mut remove = Vec::new();
+        let mut install_request = false;
 
         self.windows[0].2.ui_window(ui);
         if self.windows[0].2.take_new_window_request() {
             spawn += 1;
+        }
+        if self.windows[0].2.take_install_request() {
+            install_request = true;
         }
         if self.windows[0].2.take_open_overview_request() {
             if let Some((id, _, _)) = &self.overview {
@@ -4569,11 +4868,17 @@ impl eframe::App for NativeApp {
             if window.take_new_window_request() {
                 spawn += 1;
             }
+            if window.take_install_request() {
+                install_request = true;
+            }
             if closed {
                 remove.push(index);
             }
         }
         self.process_quit_outcome(&ctx);
+        if install_request {
+            self.start_update_install(&ctx);
+        }
         let root_id = self.windows[0].2.instance_id();
         for index in remove.into_iter().rev() {
             let (_, _, window) = self.windows.remove(index);

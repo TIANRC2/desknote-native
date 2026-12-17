@@ -14,6 +14,7 @@ mod panel;
 mod settings;
 mod tray;
 mod ui;
+mod update;
 
 fn main() -> eframe::Result {
     if matches!(instance::start(), instance::StartResult::Secondary) {

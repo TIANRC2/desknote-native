@@ -360,6 +360,7 @@ dependencies = [
  "egui_richedit",
  "image",
  "memmap2",
+ "minisign-verify",
  "rfd",
  "serde_json",
  "tray-icon",
@@ -1249,6 +1250,12 @@ checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "minisign-verify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
 
 [[package]]
 name = "miniz_oxide"
