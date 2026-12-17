@@ -11,7 +11,7 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontData, FontDefinitions, FontFamily,
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
-    StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
+    StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand, vec2,
 };
 use egui::text::CCursor;
 use egui::text_selection::visuals::paint_text_cursor;
@@ -105,6 +105,15 @@ enum QuitOutcome {
     Done,
 }
 
+const VIEWER_STROKE_WIDTHS: [f32; 4] = [0.0025, 0.004, 0.0065, 0.0095];
+const VIEWER_DOCK_BOTTOM: f32 = 18.0;
+
+struct TextDraft {
+    pos: Pos2,
+    value: String,
+    focus_pending: bool,
+}
+
 struct ViewerState {
     sources: Vec<(String, String, usize, usize)>,
     index: usize,
@@ -113,12 +122,17 @@ struct ViewerState {
     zoom: f32,
     pan: egui::Vec2,
     editing: bool,
+    space_down: bool,
     tool: Tool,
     color: Color32,
+    stroke_level: usize,
     annotations: Vec<Annotation>,
     history: Vec<Vec<Annotation>>,
     future: Vec<Vec<Annotation>>,
     draft: Option<Annotation>,
+    text_draft: Option<TextDraft>,
+    eraser_base: Option<Vec<Annotation>>,
+    eraser_path: Vec<Pos2>,
     menu: Option<Pos2>,
 }
 
@@ -132,12 +146,17 @@ impl ViewerState {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             editing: false,
+            space_down: false,
             tool: Tool::Pen,
             color: Color32::from_rgb(17, 17, 17),
+            stroke_level: 1,
             annotations: Vec::new(),
             history: Vec::new(),
             future: Vec::new(),
             draft: None,
+            text_draft: None,
+            eraser_base: None,
+            eraser_path: Vec::new(),
             menu: None,
         }
     }
@@ -148,10 +167,14 @@ impl ViewerState {
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
         self.editing = false;
+        self.space_down = false;
         self.annotations.clear();
         self.history.clear();
         self.future.clear();
         self.draft = None;
+        self.text_draft = None;
+        self.eraser_base = None;
+        self.eraser_path.clear();
         self.menu = None;
     }
 
@@ -167,10 +190,14 @@ impl ViewerState {
 
     fn cancel_edit(&mut self) {
         self.editing = false;
+        self.space_down = false;
         self.annotations.clear();
         self.history.clear();
         self.future.clear();
         self.draft = None;
+        self.text_draft = None;
+        self.eraser_base = None;
+        self.eraser_path.clear();
     }
 
     fn annotation_color(&self) -> Color32 {
@@ -181,14 +208,41 @@ impl ViewerState {
         }
     }
 
+    fn stroke_width(&self) -> f32 {
+        VIEWER_STROKE_WIDTHS[self.stroke_level.min(VIEWER_STROKE_WIDTHS.len() - 1)]
+    }
+
+    fn highlighter_width(&self) -> f32 {
+        (self.stroke_width() * 5.5).max(0.014)
+    }
+
+    fn text_size(&self) -> f32 {
+        0.016 + self.stroke_width() * 4.0
+    }
+
+    fn eraser_radius(&self) -> f32 {
+        (self.stroke_width() * 5.5).max(0.014)
+    }
+
     fn start_annotation(&mut self, point: Pos2) {
+        let width = self.stroke_width();
         self.draft = Some(match self.tool {
-            Tool::Pen | Tool::Highlighter => {
-                Annotation::freehand(self.tool, self.annotation_color(), point)
-            }
-            Tool::Rect => Annotation::shape(ShapeKind::Rect, self.color, point),
-            Tool::Ellipse => Annotation::shape(ShapeKind::Ellipse, self.color, point),
-            Tool::Arrow => Annotation::shape(ShapeKind::Arrow, self.color, point),
+            Tool::Pen => Annotation::freehand(
+                Tool::Pen,
+                self.annotation_color(),
+                point,
+                width,
+            ),
+            Tool::Highlighter => Annotation::freehand(
+                Tool::Highlighter,
+                self.annotation_color(),
+                point,
+                self.highlighter_width(),
+            ),
+            Tool::Rect => Annotation::shape(ShapeKind::Rect, self.color, point, width),
+            Tool::Ellipse => Annotation::shape(ShapeKind::Ellipse, self.color, point, width),
+            Tool::Arrow => Annotation::shape(ShapeKind::Arrow, self.color, point, width),
+            Tool::Eraser | Tool::Text => return,
         });
     }
 
@@ -203,6 +257,7 @@ impl ViewerState {
                 }
             }
             Annotation::Shape { end, .. } => *end = point,
+            Annotation::Text { .. } => {}
         }
     }
 
@@ -211,6 +266,74 @@ impl ViewerState {
             self.push_history();
             self.annotations.push(draft);
         }
+    }
+
+    fn start_text_draft(&mut self, pos: Pos2) {
+        self.text_draft = Some(TextDraft {
+            pos,
+            value: String::new(),
+            focus_pending: true,
+        });
+    }
+
+    fn commit_text_draft(&mut self) {
+        if let Some(draft) = self.text_draft.take() {
+            let text = draft.value.trim().to_string();
+            if !text.is_empty() {
+                self.push_history();
+                self.annotations.push(Annotation::text(
+                    draft.pos,
+                    text,
+                    self.color,
+                    self.text_size(),
+                ));
+            }
+        }
+    }
+
+    fn start_eraser(&mut self, point: Pos2) {
+        self.eraser_base = Some(self.annotations.clone());
+        self.eraser_path = vec![point];
+    }
+
+    fn extend_eraser(&mut self, point: Pos2, y_scale: f32) {
+        let radius = self.eraser_radius();
+        let Some(base) = self.eraser_base.as_ref() else {
+            return;
+        };
+        if self
+            .eraser_path
+            .last()
+            .is_some_and(|last| last.distance(point) <= 0.0015)
+        {
+            return;
+        }
+        self.eraser_path.push(point);
+        self.annotations = crate::annotate::erase_annotations(
+            base,
+            &self.eraser_path,
+            radius,
+            y_scale,
+        );
+    }
+
+    fn finish_eraser(&mut self) {
+        if let Some(base) = self.eraser_base.take() {
+            self.eraser_path.clear();
+            if self.annotations != base {
+                self.history.push(base);
+                self.future.clear();
+            } else {
+                self.annotations = base;
+            }
+        }
+    }
+
+    fn select_tool(&mut self, tool: Tool) {
+        self.commit_text_draft();
+        self.finish_eraser();
+        self.draft = None;
+        self.tool = tool;
     }
 }
 
@@ -1329,19 +1452,29 @@ impl DesknoteApp {
         };
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
+        let (dock_single_row, dock_max_w, dock_h) = viewer_dock_metrics(screen.width());
+        let has_text_input = viewer.text_draft.is_some();
+        viewer.space_down = !has_text_input && ctx.input(|input| input.key_down(Key::Space));
         let (esc, prev, next, copy_key) = ctx.input_mut(|input| {
-            (
-                input.consume_key(Modifiers::default(), Key::Escape),
-                input.consume_key(Modifiers::default(), Key::ArrowLeft),
-                input.consume_key(Modifiers::default(), Key::ArrowRight),
-                input.consume_key(Modifiers::COMMAND, Key::C),
-            )
+            let esc = input.consume_key(Modifiers::default(), Key::Escape);
+            if has_text_input {
+                (esc, false, false, false)
+            } else {
+                (
+                    esc,
+                    input.consume_key(Modifiers::default(), Key::ArrowLeft),
+                    input.consume_key(Modifiers::default(), Key::ArrowRight),
+                    input.consume_key(Modifiers::COMMAND, Key::C),
+                )
+            }
         });
         let mut close = false;
         let mut copy_image_now = copy_key;
         if esc {
             if viewer.menu.is_some() {
                 viewer.menu = None;
+            } else if viewer.text_draft.is_some() {
+                viewer.text_draft = None;
             } else if viewer.editing {
                 viewer.cancel_edit();
             } else {
@@ -1393,29 +1526,39 @@ impl DesknoteApp {
                         viewer.menu = Some(pos);
                     }
                 }
-                if !viewer.editing {
-                    if response.dragged() {
-                        viewer.pan += response.drag_delta();
-                    }
-                    if response.double_clicked() {
-                        viewer.zoom = 1.0;
-                        viewer.pan = egui::Vec2::ZERO;
-                    }
+                if (!viewer.editing || viewer.space_down) && response.dragged() {
+                    viewer.pan += response.drag_delta();
                 }
-                if response.hovered() {
-                    let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                    if scroll != 0.0 {
-                        viewer.zoom = (viewer.zoom * (1.0 + scroll * 0.0015)).clamp(0.2, 16.0);
-                    }
-                    if !viewer.editing {
-                        ui.ctx().set_cursor_icon(if response.dragged() {
-                            egui::CursorIcon::Grabbing
-                        } else {
-                            egui::CursorIcon::Grab
-                        });
-                    }
+                if !viewer.editing && response.double_clicked() {
+                    viewer.zoom = 1.0;
+                    viewer.pan = egui::Vec2::ZERO;
                 }
-                let content_area = screen.shrink(32.0);
+                let (scroll_y, zoom_delta) = ui.input(|input| {
+                    (input.smooth_scroll_delta.y, input.zoom_delta())
+                });
+                let zoom_factor = if (zoom_delta - 1.0).abs() > 0.001 {
+                    zoom_delta
+                } else if scroll_y != 0.0 {
+                    1.0 + scroll_y * 0.0015
+                } else {
+                    1.0
+                };
+                if (zoom_factor - 1.0).abs() > 0.0001 {
+                    viewer.zoom = (viewer.zoom * zoom_factor).clamp(0.2, 16.0);
+                }
+                if !viewer.editing || viewer.space_down {
+                    ui.ctx().set_cursor_icon(if response.dragged() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+                let mut content_area = screen.shrink(32.0);
+                if viewer.editing {
+                    let reserve = dock_h + VIEWER_DOCK_BOTTOM + 18.0;
+                    content_area.max.y = (content_area.max.y - reserve)
+                        .max(content_area.min.y + 96.0);
+                }
                 let image_rect = viewer.texture.as_ref().and_then(|texture| {
                     let [tw, th] = texture.size();
                     if tw == 0 || th == 0 {
@@ -1458,7 +1601,7 @@ impl DesknoteApp {
                         Color32::WHITE,
                     );
                 }
-                if viewer.editing {
+                if viewer.editing && !viewer.space_down {
                     if let Some(rect) = image_rect {
                         let area = ui.interact(
                             rect,
@@ -1471,25 +1614,136 @@ impl DesknoteApp {
                                 ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0),
                             )
                         };
-                        if area.drag_started() {
-                            if let Some(pos) = area.interact_pointer_pos() {
-                                viewer.start_annotation(normalize(pos));
+                        let y_scale = rect.height() / rect.width().max(1.0);
+                        match viewer.tool {
+                            Tool::Text => {
+                                if area.clicked() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.commit_text_draft();
+                                        viewer.start_text_draft(normalize(pos));
+                                    }
+                                }
+                            }
+                            Tool::Eraser => {
+                                if area.drag_started() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.start_eraser(normalize(pos));
+                                    }
+                                }
+                                if area.dragged() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.extend_eraser(normalize(pos), y_scale);
+                                    }
+                                }
+                                if area.drag_stopped() {
+                                    viewer.finish_eraser();
+                                }
+                                if area.clicked() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.start_eraser(normalize(pos));
+                                        viewer.finish_eraser();
+                                    }
+                                }
+                            }
+                            _ => {
+                                if area.drag_started() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.start_annotation(normalize(pos));
+                                    }
+                                }
+                                if area.dragged() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.extend_annotation(normalize(pos));
+                                    }
+                                }
+                                if area.drag_stopped() {
+                                    viewer.commit_annotation();
+                                }
+                                if area.clicked() {
+                                    if let Some(pos) = area.interact_pointer_pos() {
+                                        viewer.start_annotation(normalize(pos));
+                                        viewer.commit_annotation();
+                                    }
+                                }
                             }
                         }
-                        if area.dragged() {
-                            if let Some(pos) = area.interact_pointer_pos() {
-                                viewer.extend_annotation(normalize(pos));
+                        if viewer.tool == Tool::Eraser && !viewer.space_down {
+                            if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
+                                if rect.contains(pointer) {
+                                    let radius = viewer.eraser_radius() * rect.width();
+                                    painter.circle_filled(
+                                        pointer,
+                                        radius,
+                                        Color32::from_white_alpha(30),
+                                    );
+                                    painter.circle_stroke(
+                                        pointer,
+                                        radius,
+                                        Stroke::new(1.5, Color32::from_white_alpha(220)),
+                                    );
+                                }
                             }
                         }
-                        if area.drag_stopped() {
-                            viewer.commit_annotation();
+                    }
+                }
+                if viewer.editing {
+                    let text_color = viewer.color;
+                    let text_size = viewer.text_size();
+                    let mut text_commit = false;
+                    if let (Some(rect), Some(draft)) = (image_rect, viewer.text_draft.as_mut())
+                    {
+                        let font_size = (text_size * rect.width()).max(12.0);
+                        let origin = pos2(
+                            rect.min.x + draft.pos.x * rect.width(),
+                            rect.min.y + draft.pos.y * rect.height(),
+                        );
+                        let width = 240.0_f32
+                            .min((screen.max.x - 24.0 - origin.x).max(140.0));
+                        let x = origin
+                            .x
+                            .min(screen.max.x - 16.0 - width)
+                            .max(screen.min.x + 16.0);
+                        let input_rect = Rect::from_min_size(
+                            pos2(x, origin.y),
+                            vec2(width, (font_size * 1.35 + 12.0).max(30.0)),
+                        );
+                        painter.rect_filled(
+                            input_rect,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+                        );
+                        painter.rect_stroke(
+                            input_rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.5, ui::ACCENT),
+                            StrokeKind::Inside,
+                        );
+                        let response = ui.put(
+                            input_rect.shrink2(vec2(4.0, 2.0)),
+                            TextEdit::singleline(&mut draft.value)
+                                .id(Id::unique(("viewer-text-input", self.instance_id)))
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(8, 4))
+                                .font(FontId::proportional(font_size))
+                                .text_color(text_color)
+                                .hint_text(
+                                    RichText::new("输入文字")
+                                        .size((font_size * 0.85).max(11.0))
+                                        .color(Color32::from_gray(150)),
+                                ),
+                        );
+                        if draft.focus_pending {
+                            response.request_focus();
+                            draft.focus_pending = false;
                         }
-                        if area.clicked() {
-                            if let Some(pos) = area.interact_pointer_pos() {
-                                viewer.start_annotation(normalize(pos));
-                                viewer.commit_annotation();
-                            }
+                        let enter =
+                            response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                        if response.lost_focus() || enter {
+                            text_commit = true;
                         }
+                    }
+                    if text_commit {
+                        viewer.commit_text_draft();
                     }
                 }
                 let top = screen.min.y + 14.0;
@@ -1511,6 +1765,8 @@ impl DesknoteApp {
                 .clicked()
                 {
                     if viewer.editing {
+                        viewer.commit_text_draft();
+                        viewer.finish_eraser();
                         if viewer.annotations.is_empty() {
                             viewer.cancel_edit();
                         } else {
@@ -1542,181 +1798,22 @@ impl DesknoteApp {
                     }
                 }
                 if viewer.editing {
-                    let bar_bottom = screen.max.y - 20.0;
-                    let bar_h = 84.0;
-                    let shape_w = 24.0 + 3.0 * 44.0 + 2.0 * 2.0;
-                    let brush_w = 120.0 + 6.0 + 126.0 + 6.0 + 164.0;
-                    let total_w = brush_w + 10.0 + shape_w;
-                    let start_x = screen.center().x - total_w / 2.0;
-                    let toolbar_fill = Color32::from_rgb(38, 38, 44);
-                    let btn_y = bar_bottom - bar_h / 2.0 - 14.0;
-
-                    // Brush controls: keep the existing native implementation, laid out
-                    // left of the shape bar as in the WebView design.
-                    let mut x = start_x;
-                    for (label, tool) in [("画笔", Tool::Pen), ("荧光", Tool::Highlighter)] {
-                        let active = viewer.tool == tool;
-                        if ui
-                            .put(
-                                Rect::from_min_size(pos2(x, btn_y), egui::vec2(58.0, 28.0)),
-                                egui::Button::new(label).fill(if active {
-                                    Color32::from_rgb(11, 99, 246)
-                                } else {
-                                    toolbar_fill
-                                }),
-                            )
-                            .clicked()
-                        {
-                            viewer.tool = tool;
-                        }
-                        x += 62.0;
-                    }
-                    x += 4.0;
-                    let colors = [
-                        Color32::from_rgb(17, 17, 17),
-                        Color32::from_rgb(255, 59, 48),
-                        Color32::from_rgb(255, 149, 0),
-                        Color32::from_rgb(52, 199, 89),
-                        Color32::from_rgb(0, 122, 255),
-                    ];
-                    for color in colors {
-                        let active = viewer.color == color;
-                        if ui
-                            .put(
-                                Rect::from_min_size(pos2(x, btn_y + 3.0), egui::vec2(22.0, 22.0)),
-                                egui::Button::new("").fill(color).stroke(Stroke::new(
-                                    if active { 2.0 } else { 1.0 },
-                                    if active {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_white_alpha(60)
-                                    },
-                                )),
-                            )
-                            .clicked()
-                        {
-                            viewer.color = color;
-                        }
-                        x += 26.0;
-                    }
-                    x += 4.0;
-                    let can_undo = !viewer.history.is_empty();
-                    let can_redo = !viewer.future.is_empty();
-                    let can_clear = !viewer.annotations.is_empty();
-                    if ui
-                        .put(
-                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
-                            egui::Button::new(RichText::new("撤销").color(if can_undo {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_white_alpha(90)
-                            }))
-                            .fill(toolbar_fill),
-                        )
-                        .clicked()
-                        && can_undo
-                    {
-                        viewer.future.push(viewer.annotations.clone());
-                        if let Some(previous) = viewer.history.pop() {
-                            viewer.annotations = previous;
-                        }
-                    }
-                    x += 56.0;
-                    if ui
-                        .put(
-                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
-                            egui::Button::new(RichText::new("重做").color(if can_redo {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_white_alpha(90)
-                            }))
-                            .fill(toolbar_fill),
-                        )
-                        .clicked()
-                        && can_redo
-                    {
-                        viewer.history.push(viewer.annotations.clone());
-                        if let Some(next) = viewer.future.pop() {
-                            viewer.annotations = next;
-                        }
-                    }
-                    x += 56.0;
-                    if ui
-                        .put(
-                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
-                            egui::Button::new(RichText::new("清空").color(if can_clear {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_white_alpha(90)
-                            }))
-                            .fill(toolbar_fill),
-                        )
-                        .clicked()
-                        && can_clear
-                    {
-                        viewer.push_history();
-                        viewer.annotations.clear();
-                    }
-
-                    // Shape tools bar: white pill with round icon buttons.
-                    let shape_rect = Rect::from_min_size(
-                        pos2(start_x + brush_w + 10.0, bar_bottom - bar_h),
-                        egui::vec2(shape_w, bar_h),
+                    let dock_w = dock_max_w.min(screen.width() - 16.0);
+                    let dock_rect = Rect::from_min_size(
+                        pos2(
+                            screen.center().x - dock_w / 2.0,
+                            screen.max.y - VIEWER_DOCK_BOTTOM - dock_h,
+                        ),
+                        vec2(dock_w, dock_h),
                     );
-                    ui::shadow(
+                    draw_viewer_dock(
+                        ui,
                         &painter,
-                        shape_rect,
-                        42.0,
-                        [0, 9],
-                        20,
-                        0,
-                        Color32::from_black_alpha(36),
+                        self.instance_id,
+                        &mut viewer,
+                        dock_rect,
+                        dock_single_row,
                     );
-                    painter.rect_filled(shape_rect, ui::radius(42.0), Color32::from_rgb(0xfb, 0xfa, 0xf8));
-                    painter.rect_stroke(
-                        shape_rect,
-                        ui::radius(42.0),
-                        Stroke::new(1.0, Color32::from_black_alpha(16)),
-                        StrokeKind::Inside,
-                    );
-                    let shapes = [
-                        (Icon::Rect, Tool::Rect),
-                        (Icon::Ellipse, Tool::Ellipse),
-                        (Icon::Arrow, Tool::Arrow),
-                    ];
-                    let mut sx = shape_rect.min.x + 12.0;
-                    for (icon, tool) in shapes {
-                        let btn = Rect::from_min_size(
-                            pos2(sx, shape_rect.center().y - 22.0),
-                            egui::vec2(44.0, 44.0),
-                        );
-                        let active = viewer.tool == tool;
-                        let response = ui.interact(
-                            btn,
-                            Id::unique(("viewer-shape", self.instance_id, sx.to_bits())),
-                            Sense::click(),
-                        );
-                        if active {
-                            painter.circle_filled(btn.center(), 22.0, Color32::from_rgb(17, 17, 17));
-                        } else if response.hovered() {
-                            painter.circle_filled(btn.center(), 22.0, Color32::from_black_alpha(13));
-                        }
-                        ui::paint_icon(
-                            &painter,
-                            btn.center(),
-                            24.0,
-                            icon,
-                            if active { Color32::WHITE } else { Color32::from_rgb(111, 111, 116) },
-                            1.5,
-                        );
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if response.clicked() {
-                            viewer.tool = tool;
-                        }
-                        sx += 46.0;
-                    }
                 }
             });
         if let Some(menu_pos) = viewer.menu.take() {
@@ -4861,6 +4958,474 @@ fn fit_text(
         }
         let count = shown.trim_end_matches('…').chars().count().saturating_sub(1);
         shown = format!("{}…", text.chars().take(count).collect::<String>());
+    }
+}
+
+fn viewer_dock_metrics(screen_width: f32) -> (bool, f32, f32) {
+    if screen_width >= 968.0 {
+        (true, 944.0, 82.0)
+    } else {
+        (false, 520.0, 120.0)
+    }
+}
+
+fn paint_viewer_tool_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    tool: Tool,
+    color: Color32,
+    size: f32,
+) {
+    let s = size / 16.0;
+    let p = |x: f32, y: f32| pos2(center.x + (x - 8.0) * s, center.y + (y - 8.0) * s);
+    match tool {
+        Tool::Pen => ui::paint_icon(painter, center, size, Icon::Pencil, color, 1.5),
+        Tool::Rect => ui::paint_icon(painter, center, size, Icon::Rect, color, 1.5),
+        Tool::Ellipse => ui::paint_icon(painter, center, size, Icon::Ellipse, color, 1.5),
+        Tool::Arrow => ui::paint_icon(painter, center, size, Icon::Arrow, color, 1.5),
+        Tool::Highlighter => {
+            painter.line_segment([p(3.0, 13.0), p(5.8, 5.4)], Stroke::new(1.9, color));
+            painter.line_segment([p(6.9, 4.8), p(11.2, 12.0)], Stroke::new(1.9, color));
+            painter.line_segment(
+                [p(5.8, 5.4), p(6.9, 4.8)],
+                Stroke::new(1.4, color),
+            );
+            painter.line_segment(
+                [p(2.4, 14.0), p(13.2, 14.0)],
+                Stroke::new(2.4, Color32::from_rgb(255, 214, 10)),
+            );
+        }
+        Tool::Eraser => {
+            let a = p(3.4, 11.0);
+            let b = p(10.0, 4.4);
+            let c = p(12.8, 6.8);
+            let d = p(6.2, 13.4);
+            let stroke = Stroke::new(1.5, color);
+            painter.line_segment([a, b], stroke);
+            painter.line_segment([b, c], stroke);
+            painter.line_segment([c, d], stroke);
+            painter.line_segment([d, a], stroke);
+            painter.line_segment([p(6.4, 8.2), p(9.2, 10.4)], Stroke::new(1.2, color));
+        }
+        Tool::Text => {
+            painter.line_segment([p(3.4, 4.4), p(12.6, 4.4)], Stroke::new(1.8, color));
+            painter.line_segment([p(8.0, 4.4), p(8.0, 13.4)], Stroke::new(1.8, color));
+            painter.line_segment([p(6.0, 13.4), p(10.0, 13.4)], Stroke::new(1.4, color));
+        }
+    }
+}
+
+fn draw_viewer_tool_button(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    owner: u64,
+    index: usize,
+    rect: Rect,
+    viewer: &mut ViewerState,
+    tool: Tool,
+    label: &str,
+    icon_size: f32,
+    label_size: f32,
+) {
+    let response = ui.interact(
+        rect,
+        Id::unique(("viewer-tool", owner, index)),
+        Sense::click(),
+    );
+    let active = viewer.tool == tool;
+    if active {
+        painter.rect_filled(rect, ui::radius(14.0), ui::ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(rect, ui::radius(14.0), Color32::from_white_alpha(16));
+    }
+    let fg = if active {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(226, 227, 232)
+    };
+    paint_viewer_tool_icon(
+        painter,
+        pos2(rect.center().x, rect.min.y + rect.height() * 0.34),
+        tool,
+        fg,
+        icon_size,
+    );
+    painter.text(
+        pos2(rect.center().x, rect.min.y + rect.height() * 0.76),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(label_size),
+        if active {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(166, 167, 176)
+        },
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        viewer.select_tool(tool);
+    }
+}
+
+fn draw_viewer_color_button(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    owner: u64,
+    index: usize,
+    center: Pos2,
+    color: Color32,
+    viewer: &mut ViewerState,
+) {
+    let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
+    let response = ui.interact(
+        rect,
+        Id::unique(("viewer-color", owner, index)),
+        Sense::click(),
+    );
+    let active = viewer.tool != Tool::Eraser && viewer.color == color;
+    if active || response.hovered() {
+        painter.circle_stroke(
+            center,
+            14.5,
+            Stroke::new(
+                if active { 2.2 } else { 1.2 },
+                if active {
+                    Color32::WHITE
+                } else {
+                    Color32::from_white_alpha(100)
+                },
+            ),
+        );
+    }
+    painter.circle_filled(center, 11.0, color);
+    painter.circle_stroke(
+        center,
+        11.0,
+        Stroke::new(1.0, Color32::from_white_alpha(46)),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        viewer.commit_text_draft();
+        viewer.color = color;
+    }
+}
+
+fn draw_viewer_thickness_button(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    owner: u64,
+    index: usize,
+    rect: Rect,
+    viewer: &mut ViewerState,
+) {
+    let response = ui.interact(
+        rect,
+        Id::unique(("viewer-thickness", owner, index)),
+        Sense::click(),
+    );
+    let active = viewer.stroke_level == index;
+    let hovered = response.hovered();
+    if active {
+        painter.rect_filled(rect, ui::radius(10.0), ui::ACCENT);
+    } else if hovered {
+        painter.rect_filled(rect, ui::radius(10.0), Color32::from_white_alpha(16));
+    }
+    let radii = [2.5, 4.0, 5.5, 7.0];
+    painter.circle_filled(
+        rect.center(),
+        radii[index.min(radii.len() - 1)],
+        if active {
+            Color32::WHITE
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(196, 198, 208)
+        },
+    );
+    let labels = ["细", "中", "粗", "特粗"];
+    let response = response.on_hover_text(format!("画笔粗细：{}", labels[index.min(3)]));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        viewer.commit_text_draft();
+        viewer.stroke_level = index;
+    }
+}
+
+fn draw_viewer_action_button(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    owner: u64,
+    index: usize,
+    rect: Rect,
+    label: &str,
+    font_size: f32,
+    viewer: &mut ViewerState,
+) {
+    let enabled = match index {
+        0 => !viewer.history.is_empty(),
+        1 => !viewer.future.is_empty(),
+        _ => !viewer.annotations.is_empty(),
+    };
+    let response = ui.interact(
+        rect,
+        Id::unique(("viewer-action", owner, index)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hover = enabled && response.hovered();
+    if hover {
+        painter.rect_filled(
+            rect,
+            ui::radius(11.0),
+            if index == 2 {
+                Color32::from_rgba_unmultiplied(255, 59, 48, 45)
+            } else {
+                Color32::from_white_alpha(16)
+            },
+        );
+    }
+    let color = if !enabled {
+        Color32::from_white_alpha(70)
+    } else if index == 2 {
+        Color32::from_rgb(255, 145, 145)
+    } else {
+        Color32::from_rgb(236, 236, 240)
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(font_size),
+        color,
+    );
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() && enabled {
+        viewer.commit_text_draft();
+        match index {
+            0 => {
+                viewer.future.push(viewer.annotations.clone());
+                if let Some(previous) = viewer.history.pop() {
+                    viewer.annotations = previous;
+                }
+            }
+            1 => {
+                viewer.history.push(viewer.annotations.clone());
+                if let Some(next) = viewer.future.pop() {
+                    viewer.annotations = next;
+                }
+            }
+            _ => {
+                viewer.push_history();
+                viewer.annotations.clear();
+            }
+        }
+    }
+}
+
+fn draw_viewer_dock(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    owner: u64,
+    viewer: &mut ViewerState,
+    dock_rect: Rect,
+    single_row: bool,
+) {
+    ui::shadow(
+        painter,
+        dock_rect,
+        24.0,
+        [0, 11],
+        30,
+        0,
+        Color32::from_black_alpha(95),
+    );
+    painter.rect_filled(dock_rect, ui::radius(24.0), Color32::from_rgb(24, 25, 29));
+    painter.rect_stroke(
+        dock_rect,
+        ui::radius(24.0),
+        Stroke::new(1.0, Color32::from_white_alpha(18)),
+        StrokeKind::Inside,
+    );
+
+    let tools = [
+        (Tool::Pen, "画笔"),
+        (Tool::Highlighter, "荧光"),
+        (Tool::Eraser, "橡皮"),
+        (Tool::Rect, "矩形"),
+        (Tool::Ellipse, "椭圆"),
+        (Tool::Arrow, "箭头"),
+        (Tool::Text, "文字"),
+    ];
+    let colors = [
+        Color32::from_rgb(17, 17, 17),
+        Color32::from_rgb(255, 59, 48),
+        Color32::from_rgb(255, 149, 0),
+        Color32::from_rgb(52, 199, 89),
+        Color32::from_rgb(0, 122, 255),
+    ];
+    let actions = ["撤销", "重做", "清空"];
+
+    if single_row {
+        let tool_w = 46.0;
+        let tool_h = 58.0;
+        let tool_sep = 20.0;
+        let group_sep = 24.0;
+        let thickness_cell = 30.0;
+        let color_cell = 32.0;
+        let action_w = 62.0;
+        let action_h = 34.0;
+        let tools_w = tools.len() as f32 * tool_w + 2.0 * tool_sep;
+        let thickness_w = VIEWER_STROKE_WIDTHS.len() as f32 * thickness_cell;
+        let colors_w = colors.len() as f32 * color_cell;
+        let actions_w = actions.len() as f32 * action_w;
+        let total = tools_w
+            + group_sep
+            + thickness_w
+            + group_sep
+            + colors_w
+            + group_sep
+            + actions_w;
+        let top = dock_rect.min.y + (dock_rect.height() - tool_h) / 2.0;
+        let mut x = dock_rect.center().x - total / 2.0;
+        for (index, (tool, label)) in tools.iter().enumerate() {
+            if index == 3 || index == 6 {
+                let sx = x + tool_sep / 2.0;
+                painter.line_segment(
+                    [pos2(sx, top + 8.0), pos2(sx, top + tool_h - 8.0)],
+                    Stroke::new(1.0, Color32::from_white_alpha(24)),
+                );
+                x += tool_sep;
+            }
+            let rect = Rect::from_min_size(pos2(x, top), vec2(tool_w, tool_h));
+            draw_viewer_tool_button(
+                ui, painter, owner, index, rect, viewer, *tool, label, 22.0, 11.0,
+            );
+            x += tool_w;
+        }
+        let sep_y0 = dock_rect.min.y + 18.0;
+        let sep_y1 = dock_rect.max.y - 18.0;
+        let cy = dock_rect.center().y;
+        painter.line_segment(
+            [pos2(x + group_sep / 2.0, sep_y0), pos2(x + group_sep / 2.0, sep_y1)],
+            Stroke::new(1.0, Color32::from_white_alpha(24)),
+        );
+        x += group_sep;
+        for index in 0..VIEWER_STROKE_WIDTHS.len() {
+            let rect = Rect::from_min_size(
+                pos2(x + (thickness_cell - 28.0) / 2.0, cy - 18.0),
+                vec2(28.0, 36.0),
+            );
+            draw_viewer_thickness_button(ui, painter, owner, index, rect, viewer);
+            x += thickness_cell;
+        }
+        painter.line_segment(
+            [pos2(x + group_sep / 2.0, sep_y0), pos2(x + group_sep / 2.0, sep_y1)],
+            Stroke::new(1.0, Color32::from_white_alpha(24)),
+        );
+        x += group_sep;
+        for (index, color) in colors.iter().enumerate() {
+            draw_viewer_color_button(
+                ui,
+                painter,
+                owner,
+                index,
+                pos2(x + color_cell / 2.0, cy),
+                *color,
+                viewer,
+            );
+            x += color_cell;
+        }
+        painter.line_segment(
+            [pos2(x + group_sep / 2.0, sep_y0), pos2(x + group_sep / 2.0, sep_y1)],
+            Stroke::new(1.0, Color32::from_white_alpha(24)),
+        );
+        x += group_sep;
+        for (index, label) in actions.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                pos2(x, cy - action_h / 2.0),
+                vec2(action_w, action_h),
+            );
+            draw_viewer_action_button(ui, painter, owner, index, rect, label, 13.0, viewer);
+            x += action_w;
+        }
+    } else {
+        let tool_w = 46.0;
+        let tool_h = 58.0;
+        let tool_sep = 18.0;
+        let tools_w = tools.len() as f32 * tool_w + 2.0 * tool_sep;
+        let top = dock_rect.min.y + 10.0;
+        let mut x = dock_rect.center().x - tools_w / 2.0;
+        for (index, (tool, label)) in tools.iter().enumerate() {
+            if index == 3 || index == 6 {
+                let sx = x + tool_sep / 2.0;
+                painter.line_segment(
+                    [pos2(sx, top + 8.0), pos2(sx, top + tool_h - 8.0)],
+                    Stroke::new(1.0, Color32::from_white_alpha(24)),
+                );
+                x += tool_sep;
+            }
+            let rect = Rect::from_min_size(pos2(x, top), vec2(tool_w, tool_h));
+            draw_viewer_tool_button(
+                ui, painter, owner, index, rect, viewer, *tool, label, 22.0, 11.0,
+            );
+            x += tool_w;
+        }
+        let row2_y = dock_rect.min.y + 95.0;
+        let mut cx = dock_rect.min.x + 20.0;
+        for (index, color) in colors.iter().enumerate() {
+            draw_viewer_color_button(
+                ui,
+                painter,
+                owner,
+                index,
+                pos2(cx + 16.0, row2_y),
+                *color,
+                viewer,
+            );
+            cx += 32.0;
+        }
+        painter.line_segment(
+            [
+                pos2(dock_rect.min.x + 190.0, row2_y - 16.0),
+                pos2(dock_rect.min.x + 190.0, row2_y + 16.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(24)),
+        );
+        let mut tx = dock_rect.min.x + 200.0;
+        for index in 0..VIEWER_STROKE_WIDTHS.len() {
+            let rect = Rect::from_min_size(pos2(tx, row2_y - 18.0), vec2(28.0, 36.0));
+            draw_viewer_thickness_button(ui, painter, owner, index, rect, viewer);
+            tx += 28.0;
+        }
+        painter.line_segment(
+            [
+                pos2(dock_rect.min.x + 324.0, row2_y - 16.0),
+                pos2(dock_rect.min.x + 324.0, row2_y + 16.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(24)),
+        );
+        let action_w = 56.0;
+        let action_h = 34.0;
+        let mut ax = dock_rect.min.x + 332.0;
+        for (index, label) in actions.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                pos2(ax, row2_y - action_h / 2.0),
+                vec2(action_w, action_h),
+            );
+            draw_viewer_action_button(ui, painter, owner, index, rect, label, 12.5, viewer);
+            ax += action_w;
+        }
     }
 }
 
