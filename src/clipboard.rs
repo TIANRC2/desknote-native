@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ const CF_HDROP: u32 = 15;
 
 static IO: Mutex<()> = Mutex::new(());
 static WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_COMPLETE: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn io_lock() -> std::sync::MutexGuard<'static, ()> {
     IO.lock().unwrap_or_else(|error| error.into_inner())
@@ -39,10 +40,24 @@ pub(crate) fn written_sequence() -> u32 {
     WRITTEN_SEQ.load(Ordering::Relaxed)
 }
 
+pub(crate) fn last_write_complete() -> bool {
+    LAST_COMPLETE.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipFile {
     pub name: String,
     pub file: String,
+}
+
+/// One step of a multi-step paste, produced in document order at copy time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipboardSegment {
+    pub html: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub files: Vec<ClipFile>,
+    pub end: bool,
 }
 
 pub struct SystemClipboard;
@@ -53,23 +68,48 @@ impl Clipboard for SystemClipboard {
     fn put(&self, _ctx: &eframe::egui::Context, text: &str, html: Option<&str>) {
         let text = text.replace('\u{FFFC}', "");
         let Some(html) = html else {
+            LAST_COMPLETE.store(true, Ordering::Relaxed);
             if let Err(error) = write_formats("", &text, &[], &[], &[]) {
                 eprintln!("write clipboard failed: {error}");
             }
             return;
         };
-        let (images, files) = collect_media(html);
-        let store = AttachmentStore::load();
-        if let Err(error) = write_clipboard(&store, html, &text, &images, &files) {
-            eprintln!("write clipboard failed: {error}");
-        } else {
-            crate::history::remember(html, &text, &images, &files);
+        match write_selection(&text, html) {
+            Ok(true) => {}
+            Ok(false) => crate::hud::status("有附件不可用，未完整复制"),
+            Err(error) => {
+                eprintln!("write clipboard failed: {error}");
+                crate::hud::status(&format!("复制失败：{error}"));
+            }
         }
     }
 
     fn html(&self) -> Option<String> {
         read_html()
     }
+}
+
+/// Write rich HTML plus its plain-text fallback and remember it in clipboard history.
+/// Returns false when some image/attachment could not be materialized, meaning the
+/// clipboard contains only a partial copy.
+pub fn write_selection(text: &str, html: &str) -> Result<bool, String> {
+    let text = text.replace('\u{FFFC}', "");
+    let (images, files) = collect_media(html);
+    let segments = crate::document::segments_from_html(html);
+    let store = AttachmentStore::load();
+    let complete = write_clipboard(&store, html, &text, &images, &files)?;
+    crate::history::remember(html, &text, &images, &files, &segments);
+    Ok(complete)
+}
+
+/// Copy a single viewer image through the same file-list + HTML pipeline as selection copy.
+pub fn copy_image(src: &str) -> Result<(), String> {
+    let escaped = src.replace('"', "&quot;");
+    let html = format!("<p><img src=\"{escaped}\" alt=\"\"></p>");
+    if !write_selection("", &html)? {
+        return Err("图片没有完整写入剪贴板".to_string());
+    }
+    Ok(())
 }
 
 fn collect_media(html: &str) -> (Vec<String>, Vec<ClipFile>) {
@@ -99,7 +139,7 @@ pub fn write_clipboard(
     text: &str,
     images: &[String],
     files: &[ClipFile],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     write_clipboard_in(store, &clip_dir(), html, text, images, files)
 }
 
@@ -110,7 +150,7 @@ pub fn write_clipboard_in(
     text: &str,
     images: &[String],
     files: &[ClipFile],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let needs_temp =
         !images.is_empty() || files.iter().any(|file| !crate::attachments::is_link_key(&file.file));
     let prepared = if needs_temp {
@@ -129,7 +169,10 @@ pub fn write_clipboard_in(
         vec![None; images.len()]
     };
     let file_paths = write_files(store, files, prepared.then_some(dir));
-    write_formats(html, text, images, &image_paths, &file_paths)
+    let complete = image_paths.iter().all(Option::is_some) && file_paths.len() == files.len();
+    LAST_COMPLETE.store(complete, Ordering::Relaxed);
+    write_formats(html, text, images, &image_paths, &file_paths)?;
+    Ok(complete)
 }
 
 fn write_formats(
@@ -230,7 +273,7 @@ fn write_files(store: &AttachmentStore, files: &[ClipFile], dir: Option<&Path>) 
         .collect()
 }
 
-fn safe_file_name(name: &str) -> String {
+pub(crate) fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
         .chars()

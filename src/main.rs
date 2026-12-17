@@ -5,6 +5,7 @@ mod autoadd;
 mod clipboard;
 mod deletepaste;
 mod document;
+mod hud;
 mod instance;
 mod history;
 mod hotkeys;

@@ -1,6 +1,6 @@
 //! Native Desknote window: toolbar, rich-text note area and HTML file I/O.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,13 +15,17 @@ use eframe::egui::{
 };
 use egui::text::CCursor;
 use egui::text_selection::visuals::paint_text_cursor;
-use egui_richedit::{Clipboard, Laid, Mark, Model, OffsetMap, ParagraphJob, Position, RichEdit, Selection};
+use egui_richedit::{Laid, Mark, OffsetMap, ParagraphJob, Position, RichEdit, Selection};
 
 use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
-    media_from_color_image, media_from_path, open_path, AttachmentStore,
+    media_from_color_image, media_from_path, open_attachment_file, AttachmentStore,
 };
-use crate::document::{Cell, FindMatch, Marks, Media, NoteDoc};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+use crate::document::{
+    canonical_range, exclude_range, merge_ranges, range_contains, Cell, FindMatch, Marks, Media,
+    NoteDoc,
+};
 use crate::overview::{Overview, OverviewAction};
 use crate::settings;
 use crate::ui::{self, Icon, PillStyle};
@@ -66,6 +70,7 @@ struct MarqueeState {
     start: Pos2,
     current: Pos2,
     scroll_start: egui::Vec2,
+    additive: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,10 +93,16 @@ enum Action {
     SelectAll,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     Open,
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuitOutcome {
+    Cancel,
+    Done,
 }
 
 struct ViewerState {
@@ -108,6 +119,7 @@ struct ViewerState {
     history: Vec<Vec<Annotation>>,
     future: Vec<Vec<Annotation>>,
     draft: Option<Annotation>,
+    menu: Option<Pos2>,
 }
 
 impl ViewerState {
@@ -126,6 +138,7 @@ impl ViewerState {
             history: Vec::new(),
             future: Vec::new(),
             draft: None,
+            menu: None,
         }
     }
 
@@ -139,6 +152,7 @@ impl ViewerState {
         self.history.clear();
         self.future.clear();
         self.draft = None;
+        self.menu = None;
     }
 
     fn origin(&self) -> (usize, usize) {
@@ -211,6 +225,7 @@ pub struct DesknoteApp {
     confirm: Option<Pending>,
     message: Option<String>,
     force_close: bool,
+    quit_outcome: Option<QuitOutcome>,
     changed: bool,
     store: AttachmentStore,
     textures: HashMap<String, Option<TextureHandle>>,
@@ -260,6 +275,9 @@ pub struct DesknoteApp {
     message_time: f64,
     layout: Vec<ParagraphGeom>,
     marquee: Option<MarqueeState>,
+    selected_media: BTreeSet<(usize, usize)>,
+    extra_ranges: Vec<(Position<usize>, Position<usize>)>,
+    media_anchor: Option<(usize, usize)>,
 }
 
 impl DesknoteApp {
@@ -282,6 +300,7 @@ impl DesknoteApp {
             confirm: None,
             message: None,
             force_close: false,
+            quit_outcome: None,
             changed: false,
             store: AttachmentStore::load(),
             textures: HashMap::new(),
@@ -331,6 +350,9 @@ impl DesknoteApp {
             message_time: 0.0,
             layout: Vec::new(),
             marquee: None,
+            selected_media: BTreeSet::new(),
+            extra_ranges: Vec::new(),
+            media_anchor: None,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -372,27 +394,47 @@ impl DesknoteApp {
         }
     }
 
-    fn register_pending_delete(&self, from: &Position<usize>, to: &Position<usize>) {
+    fn clear_multi_selection(&mut self) {
+        self.selected_media.clear();
+        self.extra_ranges.clear();
+        self.media_anchor = None;
+    }
+
+    fn selection_ranges(&self) -> Vec<(Position<usize>, Position<usize>)> {
+        self.doc
+            .ranges_with_selection(self.editor.selection(), &self.extra_ranges)
+    }
+
+    fn register_pending_delete(&self) {
+        let ranges = self.selection_ranges();
+        let media: Vec<(usize, usize)> = self.selected_media.iter().copied().collect();
+        if ranges.is_empty() && media.is_empty() {
+            return;
+        }
         let html = self.doc.to_html();
         crate::deletepaste::register(
             self.instance_id,
-            from.clone(),
-            to.clone(),
+            ranges,
+            media,
             crate::deletepaste::doc_hash(&html),
         );
     }
 
     pub fn apply_paste_delete(
         &mut self,
-        from: Position<usize>,
-        to: Position<usize>,
+        ranges: Vec<(Position<usize>, Position<usize>)>,
+        media: Vec<(usize, usize)>,
         expected_hash: u64,
     ) {
         if crate::deletepaste::doc_hash(&self.doc.to_html()) != expected_hash {
             return;
         }
-        if self.doc.remove_range(&from, &to) {
-            self.restore_after_doc_change();
+        let media: BTreeSet<(usize, usize)> = media.into_iter().collect();
+        if let Some(pos) = self.doc.delete_multi(&ranges, &media) {
+            self.clear_multi_selection();
+            self.editor.document_replaced();
+            self.editor
+                .select(Selection::caret(self.doc.clamp(&pos)));
             self.changed = true;
         }
     }
@@ -405,6 +447,7 @@ impl DesknoteApp {
     }
 
     fn restore_after_doc_change(&mut self) {
+        self.clear_multi_selection();
         let selection = self.editor.selection().cloned();
         self.editor.document_replaced();
         if let Some(sel) = selection {
@@ -414,8 +457,113 @@ impl DesknoteApp {
         }
     }
 
-    fn request_quit(&mut self) {
-        self.quit_requested = true;
+    fn click_image_selection(&mut self, pos: (usize, usize), ctrl: bool, shift: bool) {
+        if ctrl {
+            if !self.selected_media.remove(&pos) {
+                self.selected_media.insert(pos);
+            }
+            self.media_anchor = Some(pos);
+        } else if shift
+            && !self.selected_media.is_empty()
+            && self
+                .media_anchor
+                .is_some_and(|anchor| self.selected_media.contains(&anchor))
+        {
+            let all = self.doc.image_positions();
+            let anchor = self.media_anchor.unwrap();
+            let start = all.iter().position(|p| *p == anchor);
+            let end = all.iter().position(|p| *p == pos);
+            if let (Some(a), Some(b)) = (start, end) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                for p in &all[lo..=hi] {
+                    self.selected_media.insert(*p);
+                }
+            } else {
+                self.selected_media.clear();
+                self.selected_media.insert(pos);
+                self.media_anchor = Some(pos);
+            }
+        } else {
+            self.selected_media.clear();
+            self.selected_media.insert(pos);
+            self.media_anchor = Some(pos);
+        }
+        self.extra_ranges.clear();
+        if let Some(&(paragraph, offset)) = self.selected_media.iter().next() {
+            self.editor
+                .select(Selection::caret(Position::new(paragraph, offset)));
+        }
+    }
+
+    fn delete_multi_selection(&mut self) -> bool {
+        let ranges = self.selection_ranges();
+        let media = self.selected_media.clone();
+        let Some(pos) = self.doc.delete_multi(&ranges, &media) else {
+            return false;
+        };
+        self.clear_multi_selection();
+        self.editor.document_replaced();
+        self.editor
+            .select(Selection::caret(self.doc.clamp(&pos)));
+        self.changed = true;
+        true
+    }
+
+    fn media_at_point(&self, point: Pos2) -> Option<(usize, usize, Media)> {
+        for geom in &self.layout {
+            for &(rect, offset) in &geom.atoms {
+                if rect.contains(point) {
+                    let cell = self
+                        .doc
+                        .paragraph_cells(geom.index)
+                        .and_then(|cells| cells.get(offset))?;
+                    if let Cell::Media(media, _) = cell {
+                        return Some((geom.index, offset, media.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_plain_marquee(
+        &mut self,
+        range: Option<(Position<usize>, Position<usize>)>,
+        media_hits: Vec<(usize, usize)>,
+    ) {
+        self.clear_multi_selection();
+        self.selected_media.extend(media_hits);
+        self.media_anchor = self.selected_media.iter().next().copied();
+        if let Some((from, to)) = range {
+            self.editor.select(Selection { anchor: from, focus: to });
+        } else if let Some(&(paragraph, offset)) = self.selected_media.iter().next() {
+            self.editor
+                .select(Selection::caret(Position::new(paragraph, offset)));
+        }
+    }
+
+    fn apply_additive_marquee(
+        &mut self,
+        range: Option<(Position<usize>, Position<usize>)>,
+        media_hits: Vec<(usize, usize)>,
+    ) {
+        let previous = self
+            .editor
+            .selection()
+            .and_then(|selection| canonical_range(&selection.anchor, &selection.focus));
+        self.selected_media.extend(media_hits);
+        if let Some((from, to)) = range {
+            let mut extras = self.extra_ranges.clone();
+            if let Some(previous) = previous {
+                extras.push(previous);
+            }
+            let extras = merge_ranges(extras);
+            self.extra_ranges = merge_ranges(exclude_range(
+                &extras,
+                &(from.clone(), to.clone()),
+            ));
+            self.editor.select(Selection { anchor: from, focus: to });
+        }
     }
 
     fn request_overview(&mut self) {
@@ -472,6 +620,7 @@ impl DesknoteApp {
         &mut self,
         ui: &Ui,
         response: Option<egui::Response>,
+        additive_layer: bool,
         scroll_offset: egui::Vec2,
         clip: Rect,
     ) {
@@ -488,10 +637,13 @@ impl DesknoteApp {
                 .or(pointer);
             if let Some(start) = start {
                 let current = pointer.unwrap_or(start);
+                let additive = additive_layer
+                    || ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
                 self.marquee = Some(MarqueeState {
                     start,
                     current,
                     scroll_start: scroll_offset,
+                    additive,
                 });
             }
         }
@@ -507,8 +659,13 @@ impl DesknoteApp {
                     let end = pointer.unwrap_or(marquee.current);
                     let start = marquee.start - (scroll_offset - marquee.scroll_start);
                     let rect = Rect::from_two_pos(start, end);
-                    if let Some(selection) = self.marquee_selection(rect) {
-                        self.editor.select(selection);
+                    let (media_hits, range) = marquee_hit(&self.layout, &self.doc, rect);
+                    if !media_hits.is_empty() || range.is_some() {
+                        if marquee.additive {
+                            self.apply_additive_marquee(range, media_hits);
+                        } else {
+                            self.apply_plain_marquee(range, media_hits);
+                        }
                     }
                 }
             }
@@ -517,7 +674,24 @@ impl DesknoteApp {
                 .input(|input| input.pointer.press_origin())
                 .or(pointer);
             if let Some(point) = point {
-                if let Some(selection) = self.caret_selection_at(point) {
+                if additive_layer {
+                    let mods = ui.input(|input| input.modifiers);
+                    if let Some((paragraph, offset, media)) = self.media_at_point(point) {
+                        match media {
+                            Media::Image { .. } => {
+                                self.click_image_selection((paragraph, offset), true, mods.shift);
+                            }
+                            Media::File { .. } => {
+                                self.clear_multi_selection();
+                                self.open_media_file(&media);
+                            }
+                        }
+                    } else if let Some(selection) = self.caret_selection_at(point) {
+                        self.clear_multi_selection();
+                        self.editor.select(selection);
+                    }
+                } else if let Some(selection) = self.caret_selection_at(point) {
+                    self.clear_multi_selection();
                     self.editor.select(selection);
                 }
             }
@@ -547,10 +721,6 @@ impl DesknoteApp {
             Stroke::new(1.0, ui::ACCENT),
             StrokeKind::Inside,
         );
-    }
-
-    fn marquee_selection(&self, rect: Rect) -> Option<Selection<usize>> {
-        marquee_selection(&self.layout, &self.doc, rect)
     }
 
     fn caret_selection_at(&self, point: Pos2) -> Option<Selection<usize>> {
@@ -877,6 +1047,7 @@ impl DesknoteApp {
         self.saved_title = self.title.clone();
         self.dirty = false;
         self.message = None;
+        self.clear_multi_selection();
         self.editor.document_replaced();
         self.editor.select(self.doc.caret_at_start());
     }
@@ -916,6 +1087,7 @@ impl DesknoteApp {
                 if let Err(error) = self.store.sync_note(path, &self.saved_html.clone()) {
                     self.message = Some(format!("附件索引更新失败：{error}"));
                 }
+                self.clear_multi_selection();
                 self.editor.document_replaced();
                 self.editor.select(self.doc.caret_at_start());
             }
@@ -1008,6 +1180,7 @@ impl DesknoteApp {
         let selection = self.editor.selection().cloned();
         let changed = if redo { self.doc.redo() } else { self.doc.undo() };
         if changed {
+            self.clear_multi_selection();
             self.editor.document_replaced();
             if let Some(sel) = selection {
                 let anchor = self.doc.clamp(&sel.anchor);
@@ -1064,6 +1237,7 @@ impl DesknoteApp {
         let Some(position) = self.doc.insert_media(&selection, media) else {
             return false;
         };
+        self.clear_multi_selection();
         self.editor.document_replaced();
         self.editor.select(Selection::caret(position));
         true
@@ -1087,21 +1261,19 @@ impl DesknoteApp {
         self.textures.get(src).cloned().flatten()
     }
 
-    fn media_path(&self, media: &Media) -> Option<PathBuf> {
-        match media {
-            Media::Image { src, .. } => self.store.resolve(src),
-            Media::File { file, .. } => self.store.resolve_key(file),
-        }
-    }
-
     fn open_media_file(&mut self, media: &Media) {
-        match self.media_path(media) {
-            Some(path) => {
-                if let Err(error) = open_path(&path) {
-                    self.message = Some(error);
-                }
+        let result = match media {
+            Media::File { file, name, .. } => {
+                open_attachment_file(&self.store, file, name)
             }
-            None => self.message = Some("找不到附件文件".to_string()),
+            Media::Image { src, .. } => self
+                .store
+                .resolve(src)
+                .ok_or_else(|| "找不到附件文件".to_string())
+                .and_then(|path| crate::attachments::open_path(&path)),
+        };
+        if let Err(error) = result {
+            self.message = Some(error);
         }
     }
 
@@ -1157,16 +1329,20 @@ impl DesknoteApp {
         };
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
-        let (esc, prev, next) = ctx.input_mut(|input| {
+        let (esc, prev, next, copy_key) = ctx.input_mut(|input| {
             (
                 input.consume_key(Modifiers::default(), Key::Escape),
                 input.consume_key(Modifiers::default(), Key::ArrowLeft),
                 input.consume_key(Modifiers::default(), Key::ArrowRight),
+                input.consume_key(Modifiers::COMMAND, Key::C),
             )
         });
         let mut close = false;
+        let mut copy_image_now = copy_key;
         if esc {
-            if viewer.editing {
+            if viewer.menu.is_some() {
+                viewer.menu = None;
+            } else if viewer.editing {
                 viewer.cancel_edit();
             } else {
                 close = true;
@@ -1212,6 +1388,11 @@ impl DesknoteApp {
                     Id::unique(("viewer-canvas", self.instance_id)),
                     Sense::click_and_drag(),
                 );
+                if response.secondary_clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        viewer.menu = Some(pos);
+                    }
+                }
                 if !viewer.editing {
                     if response.dragged() {
                         viewer.pan += response.drag_delta();
@@ -1538,6 +1719,34 @@ impl DesknoteApp {
                     }
                 }
             });
+        if let Some(menu_pos) = viewer.menu.take() {
+            let rows = [ui::MenuRow::Item(ui::MenuEntry {
+                label: "复制图片".to_string(),
+                hint: Some("Ctrl+C".to_string()),
+                icon: None,
+                destructive: false,
+                enabled: true,
+            })];
+            match ui::popup_menu(
+                &ctx,
+                Id::unique(("viewer-menu", self.instance_id)),
+                menu_pos,
+                &rows,
+                180.0,
+            ) {
+                ui::MenuOutcome::Chosen(0) => copy_image_now = true,
+                ui::MenuOutcome::Open => viewer.menu = Some(menu_pos),
+                ui::MenuOutcome::Dismissed => {}
+                _ => {}
+            }
+        }
+        if copy_image_now && !close {
+            let src = viewer.sources[viewer.index].0.clone();
+            match crate::clipboard::copy_image(&src) {
+                Ok(()) => self.message = Some("已复制图片".to_string()),
+                Err(error) => self.message = Some(format!("复制图片失败：{error}")),
+            }
+        }
         if save_annotation {
             let (paragraph, offset) = viewer.origin();
             let old_src = viewer.sources[viewer.index].0.clone();
@@ -1576,6 +1785,13 @@ impl DesknoteApp {
             .paragraph_cells(index)
             .unwrap_or(&[])
             .to_vec();
+        let extra_ranges = self.extra_ranges.clone();
+        let selected_media = self.selected_media.clone();
+        let extra_at = |offset: usize| -> bool {
+            extra_ranges.iter().any(|(from, to)| {
+                range_contains(from, to, &Position::new(index, offset))
+            })
+        };
         let scale = if self.collapsed { self.zoom * 0.7 } else { self.zoom };
         let text_size = TEXT_SIZE * scale;
         let line_height = LINE_HEIGHT * scale;
@@ -1665,6 +1881,7 @@ impl DesknoteApp {
                 Cell::Text(_, marks, _) => {
                     let marks = *marks;
                     let highlight = highlight_at(i);
+                    let extra = extra_at(i);
                     let mut run = String::new();
                     while i < cells.len() {
                         if let Some((paragraph, offset, _, _)) = preedit_target {
@@ -1673,7 +1890,11 @@ impl DesknoteApp {
                             }
                         }
                         match &cells[i] {
-                            Cell::Text(c, m, _) if *m == marks && highlight_at(i) == highlight => {
+                            Cell::Text(c, m, _)
+                                if *m == marks
+                                    && highlight_at(i) == highlight
+                                    && extra_at(i) == extra =>
+                            {
                                 run.push(*c);
                                 i += 1;
                             }
@@ -1684,6 +1905,7 @@ impl DesknoteApp {
                     match highlight {
                         1 => format.background = Color32::from_rgb(255, 235, 150),
                         2 => format.background = Color32::from_rgb(255, 190, 80),
+                        _ if extra => format.background = ui::alpha(ui::ACCENT, 56),
                         _ => {}
                     }
                     job.text(&run, format);
@@ -1802,7 +2024,12 @@ impl DesknoteApp {
         }
         let selection = self.editor.selection().cloned();
         for (atom_rect, media, offset) in atom_rects {
-            self.paint_media(ui, atom_rect, &media, index, offset, selection.as_ref());
+            let selected = selected_media.contains(&(index, offset))
+                || selection
+                    .as_ref()
+                    .is_some_and(|sel| position_selected(sel, index, offset))
+                || extra_at(offset);
+            self.paint_media(ui, atom_rect, &media, selected);
             let media_response = ui
                 .interact(
                     atom_rect,
@@ -1811,12 +2038,32 @@ impl DesknoteApp {
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if media_response.clicked() {
+                let mods = ui.input(|input| input.modifiers);
+                let ctrl = mods.ctrl || mods.command;
+                let shift = mods.shift;
                 match &media {
-                    Media::Image { src, .. } => self.open_viewer_for(src, index, offset),
-                    Media::File { .. } => self.open_media_file(&media),
+                    Media::Image { src, .. } => {
+                        if ctrl || shift {
+                            self.click_image_selection((index, offset), ctrl, shift);
+                        } else {
+                            self.clear_multi_selection();
+                            self.editor
+                                .select(Selection::caret(Position::new(index, offset)));
+                            self.open_viewer_for(src, index, offset);
+                        }
+                    }
+                    Media::File { .. } => {
+                        self.clear_multi_selection();
+                        self.open_media_file(&media);
+                    }
                 }
             }
             if media_response.secondary_clicked() && self.popup.is_none() {
+                if matches!(media, Media::Image { .. })
+                    && !self.selected_media.contains(&(index, offset))
+                {
+                    self.click_image_selection((index, offset), false, false);
+                }
                 if let Some(pos) = media_response.interact_pointer_pos() {
                     let kind = match &media {
                         Media::File { .. } => PopupKind::FileMenu(media.clone()),
@@ -1832,15 +2079,7 @@ impl DesknoteApp {
         }
     }
 
-    fn paint_media(
-        &mut self,
-        ui: &Ui,
-        rect: Rect,
-        media: &Media,
-        paragraph: usize,
-        offset: usize,
-        selection: Option<&Selection<usize>>,
-    ) {
+    fn paint_media(&mut self, ui: &Ui, rect: Rect, media: &Media, selected: bool) {
         if rect.width() <= 1.0 || rect.height() <= 1.0 {
             return;
         }
@@ -1851,7 +2090,6 @@ impl DesknoteApp {
         } else {
             self.zoom
         };
-        let selected = selection.is_some_and(|sel| position_selected(sel, paragraph, offset));
         match media {
             Media::Image { src, alt } => {
                 let box_rect = rect.shrink2(egui::vec2(4.0 * scale, 4.0 * scale));
@@ -1963,59 +2201,59 @@ impl DesknoteApp {
         }
     }
 
-    fn copy_selection_now(&mut self, ui: &Ui, register_delete: bool) {
-        let Some(selection) = self.editor.selection().cloned() else {
-            return;
-        };
-        if selection.is_caret() {
-            return;
+    fn copy_selection_now(&mut self, _ui: &Ui, register_delete: bool) -> bool {
+        let ranges = self.selection_ranges();
+        let media = self.selected_media.clone();
+        if ranges.is_empty() && media.is_empty() {
+            return false;
         }
-        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
-        let focus = (selection.focus.paragraph, selection.focus.offset);
-        let (from, to) = if anchor <= focus {
-            (selection.anchor, selection.focus)
-        } else {
-            (selection.focus, selection.anchor)
+        let Some((html, text)) = self.doc.multi_content(&ranges, &media) else {
+            return false;
         };
-        let Some(text) = self.doc.selected_text(&from, &to) else {
-            return;
-        };
-        let Some(fragment) = self.doc.fragment(&from, &to) else {
-            return;
-        };
-        let Some(html) = self.doc.html(&fragment) else {
-            return;
-        };
-        crate::clipboard::SYSTEM_CLIPBOARD.put(ui.ctx(), &text, Some(&html));
-        if register_delete {
-            self.register_pending_delete(&from, &to);
+        match crate::clipboard::write_selection(&text, &html) {
+            Ok(true) => {
+                if register_delete {
+                    self.register_pending_delete();
+                }
+                self.message = Some("已复制".to_string());
+                true
+            }
+            Ok(false) => {
+                let error = "有附件不可用，未完整复制";
+                self.message = Some(error.to_string());
+                crate::hud::status(error);
+                false
+            }
+            Err(error) => {
+                self.message = Some(format!("复制失败：{error}"));
+                crate::hud::status(&format!("复制失败：{error}"));
+                false
+            }
         }
-        self.message = Some("已复制".to_string());
     }
 
     fn cut_selection_now(&mut self, ui: &Ui) {
-        self.copy_selection_now(ui, false);
-        let Some(selection) = self.editor.selection().cloned() else {
-            return;
-        };
-        if selection.is_caret() {
+        let ranges = self.selection_ranges();
+        let media = self.selected_media.clone();
+        if ranges.is_empty() && media.is_empty() {
             return;
         }
-        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
-        let focus = (selection.focus.paragraph, selection.focus.offset);
-        let (from, to) = if anchor <= focus {
-            (selection.anchor, selection.focus)
-        } else {
-            (selection.focus, selection.anchor)
-        };
-        if self.doc.remove_range(&from, &to) {
-            self.restore_after_doc_change();
+        if !self.copy_selection_now(ui, false) {
+            self.message = Some("图片或附件没有完整写进剪贴板，内容已保留".to_string());
+            return;
+        }
+        if let Some(pos) = self.doc.delete_multi(&ranges, &media) {
+            self.clear_multi_selection();
+            self.editor.document_replaced();
+            self.editor
+                .select(Selection::caret(self.doc.clamp(&pos)));
             self.changed = true;
             self.message = Some("已剪切".to_string());
         }
     }
 
     fn select_all(&mut self) {
+        self.clear_multi_selection();
         self.editor.select(Selection {
             anchor: self.doc.caret_at_start().anchor,
             focus: self.doc.end_position(),
@@ -2029,6 +2267,7 @@ impl DesknoteApp {
             .cloned()
             .unwrap_or_else(|| self.doc.caret_at_start());
         if let Some(position) = self.doc.insert_html(&selection, &entry.html) {
+            self.clear_multi_selection();
             self.editor.document_replaced();
             self.editor.select(Selection::caret(position));
             self.changed = true;
@@ -2145,7 +2384,7 @@ impl DesknoteApp {
                     cancel = true;
                     break;
                 }
-                if let Some(combo) = combo_name(key, physical_key, modifiers) {
+                if let Some(combo) = combo_name(key, physical_key, modifiers, win_pressed()) {
                     chosen = Some(combo);
                     break;
                 }
@@ -2694,8 +2933,8 @@ impl DesknoteApp {
         if cleanup {
             let mut keep = crate::attachments::referenced_keys(&self.doc.to_html());
             keep.extend(crate::history::referenced_keys());
-            let fresh = crate::attachments::AttachmentStore::load();
-            match crate::attachments::cleanup_now(&fresh, &keep) {
+            let mut fresh = crate::attachments::AttachmentStore::load();
+            match crate::attachments::cleanup_now(&mut fresh, &keep) {
                 Ok(0) => self.settings_cache_status = Some("没有可清理的文件".to_string()),
                 Ok(count) => {
                     self.settings_cache_status = Some(format!("已清理 {count} 个无引用文件"));
@@ -2787,14 +3026,34 @@ impl DesknoteApp {
                 );
                 if let Some(index) = choice {
                     self.confirm = None;
-                    match index {
-                        1 => self.finish_close(&ctx),
-                        2 => {
-                            if self.save_note() {
-                                self.finish_close(&ctx);
+                    if self.quit_requested {
+                        match index {
+                            1 => {
+                                self.force_close = true;
+                                self.dirty = false;
+                                self.quit_outcome = Some(QuitOutcome::Done);
                             }
+                            2 => {
+                                if self.save_note() {
+                                    self.force_close = true;
+                                    self.dirty = false;
+                                    self.quit_outcome = Some(QuitOutcome::Done);
+                                } else {
+                                    self.quit_outcome = Some(QuitOutcome::Cancel);
+                                }
+                            }
+                            _ => self.quit_outcome = Some(QuitOutcome::Cancel),
                         }
-                        _ => {}
+                    } else {
+                        match index {
+                            1 => self.finish_close(&ctx),
+                            2 => {
+                                if self.save_note() {
+                                    self.finish_close(&ctx);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3166,7 +3425,9 @@ impl DesknoteApp {
             self.commit_ime_on_click();
         }
         if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
-            self.copy_selection_now(ui, true);
+            if self.copy_selection_now(ui, true) {
+                crate::hud::status("已复制，去目标窗口按粘贴键");
+            }
         }
         if focused {
             if let Some(entry) = crate::history::take_self_paste() {
@@ -3278,12 +3539,11 @@ impl DesknoteApp {
             self.changed = true;
         }
 
-        let selection_info = self
-            .editor
-            .selection()
-            .cloned()
-            .map(|selection| self.doc.selection_info(&selection))
-            .unwrap_or((0, 0, 0));
+        let selection_info = self.doc.multi_selection_info(
+            self.editor.selection(),
+            &self.extra_ranges,
+            &self.selected_media,
+        );
         let mut selection_parts = Vec::new();
         if selection_info.0 > 0 {
             selection_parts.push(format!("{} 个字符", selection_info.0));
@@ -3350,25 +3610,64 @@ impl DesknoteApp {
                             && self.viewer.is_none()
                             && self.popup.is_none()
                         {
+                            let multi_active =
+                                !self.selected_media.is_empty() || !self.extra_ranges.is_empty();
+                            let can_intercept =
+                                focused || (multi_active && !self.find_open && !self.title_editing);
+                            let (want_cut, want_copy, want_delete_multi) = if can_intercept {
+                                ui.ctx().input_mut(|input| {
+                                    let mut cut = false;
+                                    let mut copy = false;
+                                    let mut delete_multi = false;
+                                    input.events.retain(|event| match event {
+                                        Event::Cut => {
+                                            cut = true;
+                                            false
+                                        }
+                                        Event::Copy if multi_active => {
+                                            copy = true;
+                                            false
+                                        }
+                                        Event::Key { key, pressed: true, .. }
+                                            if multi_active
+                                                && matches!(key, Key::Backspace | Key::Delete) =>
+                                        {
+                                            delete_multi = true;
+                                            false
+                                        }
+                                        _ => true,
+                                    });
+                                    (cut, copy, delete_multi)
+                                })
+                            } else {
+                                (false, false, false)
+                            };
                             let seq_before = crate::clipboard::written_sequence();
                             let selection_before = self.editor.selection().cloned();
                             let input_changed = self.editor.input(ui, &mut self.doc);
                             self.changed |= input_changed;
+                            let selection_changed =
+                                self.editor.selection().cloned() != selection_before;
+                            if input_changed || selection_changed {
+                                self.clear_multi_selection();
+                            }
+                            if want_cut {
+                                self.cut_selection_now(ui);
+                            } else if want_delete_multi {
+                                self.delete_multi_selection();
+                            } else if want_copy {
+                                self.copy_selection_now(ui, true);
+                            }
                             if !input_changed
+                                && !want_cut
+                                && !want_delete_multi
+                                && !want_copy
                                 && crate::clipboard::written_sequence() != seq_before
+                                && crate::clipboard::last_write_complete()
                             {
                                 if let Some(selection) = selection_before {
                                     if !selection.is_caret() {
-                                        let anchor =
-                                            (selection.anchor.paragraph, selection.anchor.offset);
-                                        let focus =
-                                            (selection.focus.paragraph, selection.focus.offset);
-                                        let (from, to) = if anchor <= focus {
-                                            (selection.anchor, selection.focus)
-                                        } else {
-                                            (selection.focus, selection.anchor)
-                                        };
-                                        self.register_pending_delete(&from, &to);
+                                        self.register_pending_delete();
                                     }
                                 }
                             }
@@ -3401,11 +3700,36 @@ impl DesknoteApp {
                                 ui.add_space(if collapsed { 14.0 } else { 64.0 });
                             });
                         });
-                        background
+                        let additive_overlay = (!overlay_blocked
+                            && (ui.input(|input| input.modifiers.ctrl || input.modifiers.command)
+                                || self.marquee.is_some()))
+                        .then(|| {
+                            let mut rect = ui.clip_rect();
+                            if self.collapsed {
+                                rect.min.y = rect.min.y.max(screen.min.y + 12.0);
+                            }
+                            ui.interact(
+                                rect,
+                                Id::unique(("page-marquee-additive", self.instance_id)),
+                                Sense::click_and_drag(),
+                            )
+                        });
+                        (background, additive_overlay)
                     });
                 let scroll_offset = scroll_out.state.unclamped_offset();
                 let content_clip = scroll_out.inner_rect;
-                let marquee_response = scroll_out.inner;
+                let (background_response, additive_response) = scroll_out.inner;
+                let additive_active = additive_response.as_ref().is_some_and(|response| {
+                    response.drag_started()
+                        || response.dragged()
+                        || response.drag_stopped()
+                        || response.clicked()
+                });
+                let (marquee_response, additive_layer) = if additive_active {
+                    (additive_response, true)
+                } else {
+                    (background_response, false)
+                };
                 if !self.collapsed {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
                         self.show_topbar(
@@ -3418,7 +3742,13 @@ impl DesknoteApp {
                         );
                     });
                 }
-                self.handle_marquee(ui, marquee_response, scroll_offset, content_clip);
+                self.handle_marquee(
+                    ui,
+                    marquee_response,
+                    additive_layer,
+                    scroll_offset,
+                    content_clip,
+                );
             });
         // 便签名输入框在本帧绘制时才会产生提交/取消标记，需在绘制后处理
         if title_cancel {
@@ -3442,7 +3772,10 @@ impl DesknoteApp {
 
         if !self.collapsed
             && !selection_label.is_empty()
-            && self.editor.has_focus(ui.ctx())
+            && (self.editor.has_focus(ui.ctx())
+                || ((!self.selected_media.is_empty() || !self.extra_ranges.is_empty())
+                    && !self.title_editing
+                    && !self.find_open))
             && self.viewer.is_none()
         {
             egui::Area::new(Id::unique(("selection-pill", self.instance_id)))
@@ -3500,7 +3833,9 @@ impl DesknoteApp {
             let has_selection = self
                 .editor
                 .selection()
-                .is_some_and(|selection| !selection.is_caret());
+                .is_some_and(|selection| !selection.is_caret())
+                || !self.selected_media.is_empty()
+                || !self.extra_ranges.is_empty();
             let (rows, width) = match &popup.kind {
                 PopupKind::TopMore => (
                     vec![ui::MenuRow::Item(ui::MenuEntry {
@@ -3641,6 +3976,8 @@ pub struct NativeApp {
     last_foreign: Option<(isize, u32)>,
     hide_on_start: bool,
     icon: Option<egui::IconData>,
+    quit_active: bool,
+    quit_queue: Vec<u64>,
 }
 
 impl NativeApp {
@@ -3649,6 +3986,7 @@ impl NativeApp {
         let ctx = &cc.egui_ctx;
         crate::instance::set_context(ctx.clone());
         crate::deletepaste::set_context(ctx.clone());
+        crate::hud::start(ctx);
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = Color32::WHITE;
         visuals.window_fill = Color32::WHITE;
@@ -3689,6 +4027,8 @@ impl NativeApp {
             last_foreign: None,
             hide_on_start: autostart,
             icon,
+            quit_active: false,
+            quit_queue: Vec::new(),
         }
     }
 
@@ -3769,9 +4109,133 @@ impl NativeApp {
                     self.windows[0].2.request_overview();
                 }
                 crate::tray::TrayCommand::Quit => {
-                    self.show_root(ctx);
-                    self.windows[0].2.request_quit();
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+                    self.start_quit(ctx);
+                }
+            }
+        }
+    }
+
+    fn start_quit(&mut self, ctx: &egui::Context) {
+        if self.quit_active {
+            return;
+        }
+        let root_id = self.windows[0].2.instance_id();
+        let mut ids: Vec<u64> = self
+            .windows
+            .iter()
+            .map(|(_, _, window)| window.instance_id())
+            .collect();
+        ids.sort_by_key(|id| *id == root_id);
+        for (_, _, window) in &mut self.windows {
+            window.quit_outcome = None;
+        }
+        self.quit_queue = ids;
+        self.quit_active = true;
+        self.advance_quit(ctx);
+    }
+
+    fn advance_quit(&mut self, ctx: &egui::Context) {
+        loop {
+            while let Some(&id) = self.quit_queue.first() {
+                if self
+                    .windows
+                    .iter()
+                    .any(|(_, _, window)| window.instance_id() == id)
+                {
+                    break;
+                }
+                self.quit_queue.remove(0);
+            }
+            let Some(&id) = self.quit_queue.first() else {
+                self.quit_active = false;
+                return;
+            };
+            let Some(index) = self
+                .windows
+                .iter()
+                .position(|(_, _, window)| window.instance_id() == id)
+            else {
+                self.quit_queue.remove(0);
+                continue;
+            };
+            let is_root = self.windows[index].2.is_root;
+            if self.windows[index].2.dirty && !self.windows[index].2.force_close {
+                let viewport = self.windows[index].0;
+                let window = &mut self.windows[index].2;
+                window.quit_requested = true;
+                window.confirm = Some(Pending::Close);
+                window.quit_outcome = None;
+                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+                ctx.request_repaint();
+                return;
+            }
+            {
+                let window = &mut self.windows[index].2;
+                window.quit_requested = true;
+                window.force_close = true;
+                window.dirty = false;
+                if !is_root {
+                    window.should_close = true;
+                }
+            }
+            self.quit_queue.remove(0);
+            if is_root {
+                let viewport = self.windows[index].0;
+                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
+                self.quit_active = false;
+                return;
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn process_quit_outcome(&mut self, ctx: &egui::Context) {
+        if !self.quit_active {
+            return;
+        }
+        let Some(&id) = self.quit_queue.first() else {
+            self.quit_active = false;
+            return;
+        };
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|(_, _, window)| window.instance_id() == id)
+        else {
+            return;
+        };
+        let Some(outcome) = self.windows[index].2.quit_outcome.take() else {
+            return;
+        };
+        match outcome {
+            QuitOutcome::Cancel => {
+                self.quit_active = false;
+                self.quit_queue.clear();
+                for (_, _, window) in &mut self.windows {
+                    window.quit_requested = false;
+                    window.quit_outcome = None;
+                    if window.confirm == Some(Pending::Close) {
+                        window.confirm = None;
+                    }
+                }
+                ctx.request_repaint();
+            }
+            QuitOutcome::Done => {
+                let is_root = self.windows[index].2.is_root;
+                let window = &mut self.windows[index].2;
+                window.confirm = None;
+                window.force_close = true;
+                window.dirty = false;
+                self.quit_queue.remove(0);
+                if is_root {
+                    let viewport = self.windows[index].0;
+                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
+                    self.quit_active = false;
+                } else {
+                    self.windows[index].2.should_close = true;
+                    ctx.request_repaint();
+                    self.advance_quit(ctx);
                 }
             }
         }
@@ -3787,11 +4251,13 @@ impl NativeApp {
                     if crate::hotkeys::foreground_pid() == std::process::id() {
                         if let Some(entry) = crate::history::latest() {
                             crate::history::request_self_paste(entry);
+                        } else {
+                            crate::hud::status("没有可粘贴的内容");
                         }
                     } else {
                         std::thread::spawn(|| {
                             if let Err(error) = crate::history::deliver_to_foreground() {
-                                eprintln!("paste failed: {error}");
+                                crate::hud::status(&error);
                             }
                         });
                     }
@@ -3859,6 +4325,33 @@ impl NativeApp {
         for action in actions {
             match action {
                 OverviewAction::OpenNote(path) => self.open_note_window(ctx, path),
+                OverviewAction::DeleteNotes(paths) => self.handle_deleted_notes(&paths),
+            }
+        }
+    }
+
+    fn handle_deleted_notes(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            let target = path.to_string_lossy().to_lowercase();
+            for (_, _, window) in &mut self.windows {
+                let same = window
+                    .note_path()
+                    .is_some_and(|open| open.to_string_lossy().to_lowercase() == target);
+                if !same {
+                    continue;
+                }
+                let _ = window.store.sync_note(path, "");
+                if window.is_root {
+                    // 主窗口不关闭，原地清空成新便笺
+                    window.new_note();
+                    window.quit_requested = false;
+                } else {
+                    // 其他便笺窗口直接关闭，未保存修改也丢弃（与原版一致）
+                    window.confirm = None;
+                    window.force_close = true;
+                    window.dirty = false;
+                    window.should_close = true;
+                }
             }
         }
     }
@@ -3882,6 +4375,7 @@ impl eframe::App for NativeApp {
         self.process_tray(ctx);
         self.process_hotkeys(ctx);
         self.process_auto_add(ctx);
+        crate::hud::schedule(ctx);
         for message in crate::instance::take_messages() {
             let mut opened = false;
             let has_autostart = message.iter().any(|arg| arg == "--autostart");
@@ -3905,7 +4399,7 @@ impl eframe::App for NativeApp {
                 .iter_mut()
                 .find(|(_, _, window)| window.instance_id() == event.window_id)
             {
-                window.apply_paste_delete(event.from, event.to, event.doc_hash);
+                window.apply_paste_delete(event.ranges, event.media, event.doc_hash);
             }
         }
         if let Some((hwnd, pid, _)) = crate::hotkeys::foreground_window() {
@@ -3929,7 +4423,7 @@ impl eframe::App for NativeApp {
                             if let Err(error) =
                                 crate::history::deliver_entry_to_target(&entry, target)
                             {
-                                eprintln!("panel paste failed: {error}");
+                                crate::hud::status(&error);
                             }
                         });
                     }
@@ -3986,6 +4480,7 @@ impl eframe::App for NativeApp {
                 remove.push(index);
             }
         }
+        self.process_quit_outcome(&ctx);
         let root_id = self.windows[0].2.instance_id();
         for index in remove.into_iter().rev() {
             let (_, _, window) = self.windows.remove(index);
@@ -4007,8 +4502,17 @@ impl eframe::App for NativeApp {
             );
         }
         // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
-        if crate::hotkeys::copy_requested() {
-            let _ = crate::hotkeys::take_copy();
+        if crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
+            crate::hud::status("在便笺里选中内容，再按复制键");
+        }
+        if crate::hud::is_visible() {
+            crate::hud::deferred(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(error) = crate::attachments::cleanup_on_exit() {
+            eprintln!("附件清理失败: {error}");
         }
     }
 }
@@ -4241,13 +4745,33 @@ fn galley_range_rect(galley: &egui::Galley, start: usize, end: usize) -> Option<
     result
 }
 
+#[cfg(test)]
 fn marquee_selection(
     layout: &[ParagraphGeom],
     doc: &NoteDoc,
     rect: Rect,
 ) -> Option<Selection<usize>> {
+    let (media, range) = marquee_hit(layout, doc, rect);
+    if let Some((from, to)) = range {
+        Some(Selection {
+            anchor: from,
+            focus: to,
+        })
+    } else {
+        media
+            .first()
+            .map(|&(paragraph, offset)| Selection::caret(Position::new(paragraph, offset)))
+    }
+}
+
+fn marquee_hit(
+    layout: &[ParagraphGeom],
+    doc: &NoteDoc,
+    rect: Rect,
+) -> (Vec<(usize, usize)>, Option<(Position<usize>, Position<usize>)>) {
     let mut lo: Option<Position<usize>> = None;
     let mut hi: Option<Position<usize>> = None;
+    let mut media = Vec::new();
     for geom in layout {
         if doc
             .paragraph_cells(geom.index)
@@ -4273,23 +4797,15 @@ fn marquee_selection(
         }
         for &(atom_rect, offset) in &geom.atoms {
             if atom_rect.intersects(rect) {
-                extend_span(
-                    &mut lo,
-                    &mut hi,
-                    Position::new(geom.index, offset),
-                    Position::new(geom.index, offset + 1),
-                );
+                media.push((geom.index, offset));
             }
         }
     }
-    let (lo, hi) = (lo?, hi?);
-    if lo == hi {
-        return None;
-    }
-    Some(Selection {
-        anchor: lo,
-        focus: hi,
-    })
+    let range = match (lo, hi) {
+        (Some(lo), Some(hi)) if lo != hi && doc.range_has_text(&lo, &hi) => Some((lo, hi)),
+        _ => None,
+    };
+    (media, range)
 }
 
 fn extend_span(
@@ -4348,10 +4864,17 @@ fn fit_text(
     }
 }
 
+fn win_pressed() -> bool {
+    unsafe {
+        GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
+    }
+}
+
 fn combo_name(
     key: Key,
     physical_key: Option<Key>,
     modifiers: Modifiers,
+    win: bool,
 ) -> Option<String> {
     let key = physical_key.unwrap_or(key);
     let name = match key {
@@ -4381,6 +4904,9 @@ fn combo_name(
     }
     if modifiers.shift {
         parts.push("Shift".to_string());
+    }
+    if win {
+        parts.push("Win".to_string());
     }
     if parts.is_empty() {
         return None;
@@ -4492,6 +5018,80 @@ mod tests {
         push_preedit_atoms(&mut job, "shi", None, base);
         assert_eq!(job.layout_job().text, "shi");
         assert_eq!(job.layout_job().sections.len(), 1);
+    }
+
+    #[test]
+    fn image_multi_selection_supports_ctrl_toggle_and_shift_range() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html(
+            "<p><img src=\"attachment://0123456789abcdef\"><img src=\"attachment://fedcba9876543210\"><img src=\"attachment://1111111111111111\"></p>",
+        );
+        app.click_image_selection((0, 0), false, false);
+        assert_eq!(app.selected_media.iter().copied().collect::<Vec<_>>(), vec![(0, 0)]);
+        app.click_image_selection((0, 2), true, false);
+        assert_eq!(
+            app.selected_media.iter().copied().collect::<Vec<_>>(),
+            vec![(0, 0), (0, 2)]
+        );
+        app.click_image_selection((0, 1), false, true);
+        assert_eq!(
+            app.selected_media.iter().copied().collect::<Vec<_>>(),
+            vec![(0, 0), (0, 1), (0, 2)]
+        );
+        app.click_image_selection((0, 0), true, false);
+        assert_eq!(
+            app.selected_media.iter().copied().collect::<Vec<_>>(),
+            vec![(0, 1), (0, 2)]
+        );
+    }
+
+    #[test]
+    fn additive_marquee_keeps_previous_primary_as_extra_range() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html("<p>abcdefgh</p>");
+        app.editor.select(Selection {
+            anchor: Position::new(0, 0),
+            focus: Position::new(0, 2),
+        });
+        app.apply_additive_marquee(
+            Some((Position::new(0, 3), Position::new(0, 5))),
+            Vec::new(),
+        );
+        assert_eq!(app.extra_ranges, vec![(Position::new(0, 0), Position::new(0, 2))]);
+        app.apply_additive_marquee(
+            Some((Position::new(0, 0), Position::new(0, 1))),
+            Vec::new(),
+        );
+        assert_eq!(
+            app.extra_ranges,
+            vec![
+                (Position::new(0, 1), Position::new(0, 2)),
+                (Position::new(0, 3), Position::new(0, 5)),
+            ]
+        );
+        app.apply_additive_marquee(None, vec![(0, 2)]);
+        assert!(app.selected_media.contains(&(0, 2)));
+        assert!(!app.extra_ranges.is_empty());
+        app.apply_plain_marquee(None, vec![(0, 1)]);
+        assert!(app.extra_ranges.is_empty());
+        assert_eq!(app.selected_media.iter().copied().collect::<Vec<_>>(), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn hotkey_combo_supports_win_modifier() {
+        let modifiers = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let combo = combo_name(Key::A, None, modifiers, true).unwrap();
+        assert_eq!(combo, "Alt+Win+A");
+        assert_eq!(
+            combo_name(Key::A, None, Modifiers::COMMAND, false).unwrap(),
+            "Ctrl+A"
+        );
+        assert!(combo_name(Key::ArrowLeft, None, Modifiers::COMMAND, false).is_none());
     }
 
     #[test]

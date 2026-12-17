@@ -159,14 +159,19 @@ pub fn start(ctx: eframe::egui::Context) {
                         (OPEN_ID, wanted.open.as_str(), "打开剪贴栏"),
                         (SHOW_ID, wanted.show.as_str(), "显示便笺"),
                     ];
+                    // Keep labels aligned with the original Tauri messages.
                     for (id, value, label) in entries {
                         match parse_hotkey(value) {
                             Some((modifiers, key)) => {
                                 if RegisterHotKey(None, id, modifiers, key).is_err() {
-                                    eprintln!("hotkey {label} {value} failed to register");
+                                    crate::hud::status(&format!(
+                                        "{label}快捷键 {value} 注册失败"
+                                    ));
                                 }
                             }
-                            None => eprintln!("invalid hotkey {label}: {value}"),
+                            None => crate::hud::status(&format!(
+                                "无效的{label}快捷键：{value}"
+                            )),
                         }
                     }
                     registered = Some(wanted.clone());

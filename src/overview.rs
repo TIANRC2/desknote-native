@@ -30,6 +30,7 @@ const ROW_GAP: f32 = 26.0;
 
 pub enum OverviewAction {
     OpenNote(PathBuf),
+    DeleteNotes(Vec<PathBuf>),
 }
 
 struct NoteEntry {
@@ -963,12 +964,20 @@ impl Overview {
                 self.delete_targets = None;
                 if index == 1 {
                     let mut failed = None;
+                    let mut removed = Vec::new();
                     for target in &targets {
                         if let Err(error) = fs::remove_file(target) {
                             if target.exists() {
                                 failed = Some(error.to_string());
+                            } else {
+                                removed.push(target.clone());
                             }
+                        } else {
+                            removed.push(target.clone());
                         }
+                    }
+                    if !removed.is_empty() {
+                        actions.push(OverviewAction::DeleteNotes(removed));
                     }
                     if let Some(error) = failed {
                         self.error = Some(error);

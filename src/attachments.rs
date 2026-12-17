@@ -3,7 +3,7 @@
 //! the configured cache directory); `attachments.json` maps `link-*` keys to
 //! original file paths.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -121,6 +121,23 @@ impl AttachmentStore {
     fn save_index(&self) -> Result<(), String> {
         let links = self.links.lock().unwrap().clone();
         self.save_index_with_links(&links)
+    }
+
+    // 去掉已经不存在的便笺；父目录也找不到时可能只是移动硬盘没插，先保留引用
+    fn reconcile_notes(&mut self) -> Result<(), String> {
+        let gone: Vec<String> = self
+            .notes
+            .keys()
+            .filter(|key| note_gone(key))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        for key in gone {
+            self.notes.remove(&key);
+        }
+        self.save_index()
     }
 
     fn save_index_with_links(&self, links: &HashMap<String, PathBuf>) -> Result<(), String> {
@@ -433,17 +450,53 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
 }
 
-/// Delete unreferenced content blobs older than the grace period.
-pub fn cleanup_now(store: &AttachmentStore, keep: &[String]) -> Result<usize, String> {
-    let mut referenced = std::collections::BTreeSet::new();
+fn note_gone(key: &str) -> bool {
+    let path = Path::new(key);
+    if path.is_file() {
+        return false;
+    }
+    path.parent().map(|parent| parent.exists()).unwrap_or(false)
+}
+
+/// 设置页“立即清理”：保留当前编辑器未保存附件和剪贴板历史，清掉 5 分钟前的无引用缓存。
+pub fn cleanup_now(store: &mut AttachmentStore, keep: &[String]) -> Result<usize, String> {
+    store.reconcile_notes()?;
+    let mut referenced = BTreeSet::new();
     for refs in store.notes.values() {
         referenced.extend(refs.keys().cloned());
     }
     referenced.extend(keep.iter().cloned());
+    Ok(cleanup_files(store, &referenced, Some(Duration::from_secs(300))))
+}
+
+/// 退出时调用：按索引整理失效便笺，再删除没有任何便笺引用的缓存。
+pub fn cleanup_on_exit() -> Result<usize, String> {
+    let base = app_data_dir().ok_or_else(|| "找不到应用数据目录".to_string())?;
+    let index_path = base.join("attachments.json");
+    if !index_path.is_file() {
+        return Ok(0);
+    }
+    let bytes = fs::read(&index_path).map_err(|e| e.to_string())?;
+    serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?;
+    let mut store = AttachmentStore::load();
+    store.reconcile_notes()?;
+    let referenced: BTreeSet<String> = store
+        .notes
+        .values()
+        .flat_map(|refs| refs.keys().cloned())
+        .collect();
+    Ok(cleanup_files(&store, &referenced, None))
+}
+
+fn cleanup_files(
+    store: &AttachmentStore,
+    referenced: &BTreeSet<String>,
+    min_age: Option<Duration>,
+) -> usize {
     let mut deleted = 0;
     let now = SystemTime::now();
     let Ok(entries) = fs::read_dir(&store.cache_dir) else {
-        return Ok(0);
+        return 0;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -456,20 +509,22 @@ pub fn cleanup_now(store: &AttachmentStore, keep: &[String]) -> Result<usize, St
         if !valid_key_text(name) || referenced.contains(name) {
             continue;
         }
-        let fresh = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age < Duration::from_secs(300));
-        if fresh {
-            continue;
+        if let Some(min_age) = min_age {
+            let fresh = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age < min_age);
+            if fresh {
+                continue;
+            }
         }
         if fs::remove_file(&path).is_ok() {
             deleted += 1;
         }
     }
-    Ok(deleted)
+    deleted
 }
 
 pub fn referenced_keys(html: &str) -> Vec<String> {
@@ -507,6 +562,28 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     } else {
         Err("无法用默认应用打开文件".to_string())
     }
+}
+
+/// 打开附件：引用附件直接用原路径；缓存附件先复制到带原文件名/扩展名的临时文件。
+pub fn open_attachment_file(
+    store: &AttachmentStore,
+    file: &str,
+    name: &str,
+) -> Result<(), String> {
+    if is_link_key(file) {
+        let path = store
+            .resolve_key(file)
+            .ok_or_else(|| "找不到原文件".to_string())?;
+        return open_path(&path);
+    }
+    let source = store
+        .resolve_key(file)
+        .ok_or_else(|| "附件不存在或已被清理".to_string())?;
+    let dir = std::env::temp_dir().join("desknote-open").join(file);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(crate::clipboard::safe_file_name(name));
+    fs::copy(&source, &target).map_err(|e| e.to_string())?;
+    open_path(&target)
 }
 
 pub fn reveal_path(path: &Path) -> Result<(), String> {

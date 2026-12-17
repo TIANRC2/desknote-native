@@ -2,7 +2,9 @@
 //! Reads and writes the same HTML fragment format the Tauri editor saved.
 
 use egui_richedit::{Edit, Fragment, Mark, Model, Position, Selection};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::clipboard::{ClipFile, ClipboardSegment};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Marks(u8);
@@ -156,6 +158,78 @@ fn spans(
     Some(out)
 }
 
+fn pos_key(position: &Position<usize>) -> (usize, usize) {
+    (position.paragraph, position.offset)
+}
+
+pub fn canonical_range(
+    from: &Position<usize>,
+    to: &Position<usize>,
+) -> Option<(Position<usize>, Position<usize>)> {
+    if from == to {
+        return None;
+    }
+    if pos_key(from) <= pos_key(to) {
+        Some((from.clone(), to.clone()))
+    } else {
+        Some((to.clone(), from.clone()))
+    }
+}
+
+pub fn range_contains(
+    from: &Position<usize>,
+    to: &Position<usize>,
+    pos: &Position<usize>,
+) -> bool {
+    let key = pos_key(pos);
+    pos_key(from) <= key && key < pos_key(to)
+}
+
+pub fn merge_ranges(
+    mut ranges: Vec<(Position<usize>, Position<usize>)>,
+) -> Vec<(Position<usize>, Position<usize>)> {
+    ranges.retain(|(from, to)| pos_key(from) < pos_key(to));
+    ranges.sort_by(|a, b| pos_key(&a.0).cmp(&pos_key(&b.0)));
+    let mut merged: Vec<(Position<usize>, Position<usize>)> = Vec::new();
+    for (from, to) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if pos_key(&from) <= pos_key(&last.1) {
+                if pos_key(&to) > pos_key(&last.1) {
+                    last.1 = to;
+                }
+                continue;
+            }
+        }
+        merged.push((from, to));
+    }
+    merged
+}
+
+/// Remove the part covered by `cut` from each range (used by Ctrl additive marquee).
+pub fn exclude_range(
+    ranges: &[(Position<usize>, Position<usize>)],
+    cut: &(Position<usize>, Position<usize>),
+) -> Vec<(Position<usize>, Position<usize>)> {
+    let cut_from = pos_key(&cut.0);
+    let cut_to = pos_key(&cut.1);
+    let mut out = Vec::new();
+    for (from, to) in ranges {
+        let a = pos_key(from);
+        let b = pos_key(to);
+        if b <= cut_from || a >= cut_to {
+            out.push((from.clone(), to.clone()));
+            continue;
+        }
+        if a < cut_from {
+            out.push((from.clone(), cut.0.clone()));
+        }
+        if b > cut_to {
+            out.push((cut.1.clone(), to.clone()));
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindMatch {
     pub paragraph: usize,
@@ -239,6 +313,7 @@ impl NoteDoc {
         out
     }
 
+    #[allow(dead_code)]
     pub fn selection_info(&self, selection: &Selection<usize>) -> (usize, usize, usize) {
         if selection.is_caret() {
             return (0, 0, 0);
@@ -265,6 +340,206 @@ impl NoteDoc {
             }
         }
         (chars, images, files)
+    }
+
+    pub fn ranges_with_selection(
+        &self,
+        selection: Option<&Selection<usize>>,
+        extras: &[(Position<usize>, Position<usize>)],
+    ) -> Vec<(Position<usize>, Position<usize>)> {
+        let mut all = extras.to_vec();
+        if let Some(selection) = selection {
+            if let Some(range) = canonical_range(&selection.anchor, &selection.focus) {
+                all.push(range);
+            }
+        }
+        merge_ranges(all)
+    }
+
+    pub fn multi_selection_info(
+        &self,
+        selection: Option<&Selection<usize>>,
+        extras: &[(Position<usize>, Position<usize>)],
+        media: &BTreeSet<(usize, usize)>,
+    ) -> (usize, usize, usize) {
+        let ranges = self.ranges_with_selection(selection, extras);
+        let mut chars = 0usize;
+        let mut images = 0usize;
+        let mut files = 0usize;
+        let mut media_left = media.clone();
+        for (from, to) in &ranges {
+            let Some(spans) = spans(self, from, to) else {
+                continue;
+            };
+            for (paragraph, range) in spans {
+                for (index, cell) in self.paragraphs[paragraph].cells[range.clone()].iter().enumerate() {
+                    let offset = range.start + index;
+                    match cell {
+                        Cell::Text(c, _, _) if *c != '\n' && *c != '\u{FFFC}' => chars += 1,
+                        Cell::Media(Media::Image { .. }, _) => {
+                            images += 1;
+                            media_left.remove(&(paragraph, offset));
+                        }
+                        Cell::Media(Media::File { .. }, _) => {
+                            files += 1;
+                            media_left.remove(&(paragraph, offset));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (paragraph, offset) in media_left {
+            match self
+                .paragraphs
+                .get(paragraph)
+                .and_then(|para| para.cells.get(offset))
+            {
+                Some(Cell::Media(Media::Image { .. }, _)) => images += 1,
+                Some(Cell::Media(Media::File { .. }, _)) => files += 1,
+                _ => {}
+            }
+        }
+        (chars, images, files)
+    }
+
+    pub fn range_has_text(
+        &self,
+        from: &Position<usize>,
+        to: &Position<usize>,
+    ) -> bool {
+        let Some(span_list) = spans(self, from, to) else {
+            return false;
+        };
+        span_list.into_iter().any(|(paragraph, range)| {
+            self.paragraphs[paragraph].cells[range].iter().any(|cell| {
+                matches!(cell, Cell::Text(c, _, _) if *c != '\n' && *c != '\u{FFFC}')
+            })
+        })
+    }
+
+    pub fn image_positions(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (paragraph, para) in self.paragraphs.iter().enumerate() {
+            for (offset, cell) in para.cells.iter().enumerate() {
+                if matches!(cell, Cell::Media(Media::Image { .. }, _)) {
+                    out.push((paragraph, offset));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn multi_content(
+        &self,
+        ranges: &[(Position<usize>, Position<usize>)],
+        media: &BTreeSet<(usize, usize)>,
+    ) -> Option<(String, String)> {
+        enum Piece {
+            Range(Vec<Paragraph>),
+            Media(Media),
+        }
+        let mut items: Vec<((usize, usize), Piece)> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        for (from, to) in ranges {
+            let span_list = spans(self, from, to)?;
+            if from == to {
+                continue;
+            }
+            let mut block = Vec::new();
+            let mut parts = Vec::new();
+            for (paragraph, range) in span_list {
+                let cells: Vec<Cell> = self.paragraphs[paragraph].cells[range.clone()]
+                    .iter()
+                    .map(Cell::without_auto)
+                    .collect();
+                let mut line = String::new();
+                for cell in &self.paragraphs[paragraph].cells[range] {
+                    if let Cell::Text(c, _, _) = cell {
+                        line.push(*c);
+                    }
+                }
+                if !line.is_empty() {
+                    parts.push(line);
+                }
+                block.push(Paragraph { cells });
+            }
+            let text = parts.join("\n");
+            if !text.is_empty() {
+                texts.push(text);
+            }
+            items.push(((from.paragraph, from.offset), Piece::Range(block)));
+        }
+        for &(paragraph, offset) in media {
+            let pos = Position::new(paragraph, offset);
+            if ranges.iter().any(|(from, to)| range_contains(from, to, &pos)) {
+                continue;
+            }
+            let Some(Cell::Media(media, _)) = self
+                .paragraphs
+                .get(paragraph)
+                .and_then(|para| para.cells.get(offset))
+            else {
+                continue;
+            };
+            items.push(((paragraph, offset), Piece::Media(media.clone())));
+        }
+        items.sort_by_key(|(key, _)| *key);
+        let mut paragraphs = Vec::new();
+        for (_, piece) in items {
+            match piece {
+                Piece::Range(mut block) => paragraphs.append(&mut block),
+                Piece::Media(media) => paragraphs.push(Paragraph {
+                    cells: vec![Cell::Media(media, None)],
+                }),
+            }
+        }
+        if paragraphs.is_empty() {
+            return None;
+        }
+        Some((serialize_html(&paragraphs), texts.join("\n")))
+    }
+
+    pub fn delete_multi(
+        &mut self,
+        ranges: &[(Position<usize>, Position<usize>)],
+        media: &BTreeSet<(usize, usize)>,
+    ) -> Option<Position<usize>> {
+        let mut deletions = Vec::new();
+        for (from, to) in ranges {
+            if pos_key(from) >= pos_key(to) {
+                continue;
+            }
+            spans(self, from, to)?;
+            deletions.push((from.clone(), to.clone()));
+        }
+        for &(paragraph, offset) in media {
+            let pos = Position::new(paragraph, offset);
+            if ranges.iter().any(|(from, to)| range_contains(from, to, &pos)) {
+                continue;
+            }
+            let is_media = self
+                .paragraphs
+                .get(paragraph)
+                .and_then(|para| para.cells.get(offset))
+                .is_some_and(|cell| matches!(cell, Cell::Media(_, _)));
+            if !is_media {
+                continue;
+            }
+            deletions.push((pos, Position::new(paragraph, offset + 1)));
+        }
+        if deletions.is_empty() {
+            return None;
+        }
+        deletions.sort_by(|a, b| pos_key(&b.0).cmp(&pos_key(&a.0)));
+        let earliest = deletions.last()?.0.clone();
+        self.snapshot();
+        for (from, to) in deletions {
+            if self.replace_cells(&from, &to, Vec::new(), false).is_none() {
+                return None;
+            }
+        }
+        Some(earliest)
     }
 
     pub fn replace_image_src(&mut self, paragraph: usize, offset: usize, new_src: &str) -> bool {
@@ -466,6 +741,7 @@ impl NoteDoc {
         Some(Position::new(from.paragraph, from.offset + count))
     }
 
+    #[allow(dead_code)]
     pub fn selected_text(
         &self,
         from: &Position<usize>,
@@ -1096,34 +1372,118 @@ fn wrap_marks(text: &str, marks: Marks, out: &mut String) {
     }
 }
 
+fn serialize_inline_cells(cells: &[Cell]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < cells.len() {
+        match &cells[i] {
+            Cell::Media(media, _) => {
+                out.push_str(&media_html(media));
+                i += 1;
+            }
+            Cell::Text(_, marks, _) => {
+                let marks = *marks;
+                let mut run = String::new();
+                while i < cells.len() {
+                    match &cells[i] {
+                        Cell::Text(c, m, _) if *m == marks => {
+                            run.push(*c);
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                wrap_marks(&run, marks, &mut out);
+            }
+        }
+    }
+    out
+}
+
 pub fn serialize_html(paragraphs: &[Paragraph]) -> String {
     let mut out = String::new();
     for para in paragraphs {
         out.push_str("<p>");
-        let mut i = 0;
-        while i < para.cells.len() {
-            match &para.cells[i] {
-                Cell::Media(media, _) => {
-                    out.push_str(&media_html(media));
-                    i += 1;
-                }
-                Cell::Text(_, marks, _) => {
-                    let marks = *marks;
-                    let mut run = String::new();
-                    while i < para.cells.len() {
-                        match &para.cells[i] {
-                            Cell::Text(c, m, _) if *m == marks => {
-                                run.push(*c);
-                                i += 1;
-                            }
-                            _ => break,
-                        }
+        out.push_str(&serialize_inline_cells(&para.cells));
+        out.push_str("</p>");
+    }
+    out
+}
+
+fn cell_kind(cell: &Cell) -> u8 {
+    match cell {
+        Cell::Text(..) => 0,
+        Cell::Media(Media::Image { .. }, _) => 1,
+        Cell::Media(Media::File { .. }, _) => 2,
+    }
+}
+
+fn cells_text(cells: &[Cell]) -> String {
+    let mut out = String::new();
+    for cell in cells {
+        if let Cell::Text(c, _, _) = cell {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+fn segments_from_cells(cells: &[Cell]) -> Vec<ClipboardSegment> {
+    if cells.is_empty() {
+        return vec![ClipboardSegment {
+            html: "<p></p>".to_string(),
+            end: true,
+            ..Default::default()
+        }];
+    }
+    let mut runs: Vec<ClipboardSegment> = Vec::new();
+    let mut i = 0;
+    while i < cells.len() {
+        let kind = cell_kind(&cells[i]);
+        let start = i;
+        while i < cells.len() && cell_kind(&cells[i]) == kind {
+            i += 1;
+        }
+        let slice = &cells[start..i];
+        let mut segment = ClipboardSegment::default();
+        segment.html = serialize_inline_cells(slice);
+        match kind {
+            0 => segment.text = cells_text(slice),
+            1 => {
+                for cell in slice {
+                    if let Cell::Media(Media::Image { src, .. }, _) = cell {
+                        segment.images.push(src.clone());
                     }
-                    wrap_marks(&run, marks, &mut out);
+                }
+            }
+            _ => {
+                for cell in slice {
+                    if let Cell::Media(Media::File { file, name, .. }, _) = cell {
+                        segment.files.push(ClipFile {
+                            name: name.clone(),
+                            file: file.clone(),
+                        });
+                    }
                 }
             }
         }
-        out.push_str("</p>");
+        runs.push(segment);
+    }
+    if runs.len() == 1 {
+        runs[0].html = format!("<p>{}</p>", serialize_inline_cells(cells));
+    }
+    if let Some(last) = runs.last_mut() {
+        last.end = true;
+    }
+    runs
+}
+
+/// Split copied HTML into paste-order segments: paragraphs and inline
+/// text/image/file runs in document order, with `end` marking block boundaries.
+pub fn segments_from_html(html: &str) -> Vec<ClipboardSegment> {
+    let mut out = Vec::new();
+    for paragraph in parse_html(html) {
+        out.extend(segments_from_cells(&paragraph.cells));
     }
     out
 }
@@ -1326,6 +1686,83 @@ mod tests {
         };
         assert_eq!(doc.selection_info(&selection), (3, 1, 1));
         assert_eq!(doc.selection_info(&Selection::caret(Position::new(0, 1))), (0, 0, 0));
+    }
+
+    #[test]
+    fn multi_selection_content_and_counts_merge_ranges_and_media() {
+        let doc = NoteDoc::from_html(
+            "<p>ab<img src=\"attachment://0123456789abcdef\">cd<span class=\"note-file\" data-file=\"1111111111111111\" data-name=\"a.log\">a.log</span></p><p>ef<img src=\"attachment://fedcba9876543210\">gh</p>",
+        );
+        let ranges = vec![
+            (Position::new(0, 0), Position::new(0, 2)),
+            (Position::new(1, 0), Position::new(1, 1)),
+        ];
+        let media = BTreeSet::from([(0, 2), (0, 5), (1, 2)]);
+        let selection = Selection {
+            anchor: Position::new(0, 0),
+            focus: Position::new(0, 2),
+        };
+        let info = doc.multi_selection_info(
+            Some(&selection),
+            &[(Position::new(1, 0), Position::new(1, 1))],
+            &media,
+        );
+        assert_eq!(info, (3, 2, 1));
+
+        let (html, text) = doc.multi_content(&ranges, &media).unwrap();
+        assert_eq!(text, "ab\ne");
+        let img1 = html.find("attachment://0123456789abcdef").unwrap();
+        let file = html.find("1111111111111111").unwrap();
+        let range2 = html.find("<p>e</p>").unwrap();
+        let img2 = html.find("attachment://fedcba9876543210").unwrap();
+        assert!(img1 < file && file < range2 && range2 < img2);
+
+        let covered = vec![(Position::new(0, 0), Position::new(0, 3))];
+        let (deduped, _) = doc
+            .multi_content(&covered, &BTreeSet::from([(0, 2)]))
+            .unwrap();
+        assert_eq!(deduped.matches("attachment://0123456789abcdef").count(), 1);
+    }
+
+    #[test]
+    fn delete_multi_removes_ranges_and_media_with_single_undo() {
+        let mut doc = NoteDoc::from_html(
+            "<p>ab<img src=\"attachment://0123456789abcdef\">cd</p><p>ef<img src=\"attachment://fedcba9876543210\">gh</p>",
+        );
+        let original = doc.to_html();
+        let ranges = vec![
+            (Position::new(0, 0), Position::new(0, 2)),
+            (Position::new(1, 0), Position::new(1, 1)),
+        ];
+        let media = BTreeSet::from([(0, 2), (1, 2)]);
+        let caret = doc.delete_multi(&ranges, &media).unwrap();
+        assert_eq!((caret.paragraph, caret.offset), (0, 0));
+        assert_eq!(doc.to_html(), "<p>cd</p><p>fgh</p>");
+        assert!(doc.undo());
+        assert_eq!(doc.to_html(), original);
+    }
+
+    #[test]
+    fn ranges_merge_and_exclude_overlap() {
+        let merged = merge_ranges(vec![
+            (Position::new(0, 2), Position::new(0, 4)),
+            (Position::new(0, 0), Position::new(0, 3)),
+        ]);
+        assert_eq!(
+            merged,
+            vec![(Position::new(0, 0), Position::new(0, 4))]
+        );
+        let pieces = exclude_range(
+            &[(Position::new(0, 0), Position::new(0, 5))],
+            &(Position::new(0, 2), Position::new(0, 3)),
+        );
+        assert_eq!(
+            pieces,
+            vec![
+                (Position::new(0, 0), Position::new(0, 2)),
+                (Position::new(0, 3), Position::new(0, 5)),
+            ]
+        );
     }
 
     #[test]

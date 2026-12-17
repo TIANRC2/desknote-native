@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HGLOBAL, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
@@ -18,11 +18,13 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_SNAPSHOT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::attachments::{AttachmentStore, media_from_path_as_file};
@@ -49,6 +51,7 @@ static LAST_CONTENT: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(Default
 static RECORDS: LazyLock<Mutex<Vec<Record>>> = LazyLock::new(Default::default);
 static EVENTS: LazyLock<Mutex<Vec<AutoAddEvent>>> = LazyLock::new(Default::default);
 static LAST_CONSUMED_SEQ: AtomicU32 = AtomicU32::new(0);
+static HISTORY_AT: AtomicU64 = AtomicU64::new(0);
 static JUST_CONSUMED: LazyLock<Mutex<Option<(u64, Instant)>>> = LazyLock::new(Default::default);
 static CTX: LazyLock<Mutex<Option<eframe::egui::Context>>> = LazyLock::new(Default::default);
 
@@ -148,6 +151,7 @@ fn poll() {
     let Some((content, sequence)) = take_new_content() else {
         return;
     };
+    let history = take_history();
     let target = LATEST_TARGET.load(Ordering::Relaxed);
     let (content, hash) = match content {
         Content::Image(mut dib) => {
@@ -162,7 +166,14 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                put_back(record, sequence);
+                if history {
+                    consume_record(record, sequence);
+                } else {
+                    put_back(record, sequence);
+                }
+                return;
+            }
+            if history {
                 return;
             }
             if duplicate(target, hash) {
@@ -193,7 +204,14 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                put_back(record, sequence);
+                if history {
+                    consume_record(record, sequence);
+                } else {
+                    put_back(record, sequence);
+                }
+                return;
+            }
+            if history {
                 return;
             }
             if duplicate(target, hash) {
@@ -210,19 +228,27 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                put_back(record, sequence);
+                if history {
+                    consume_record(record, sequence);
+                } else {
+                    put_back(record, sequence);
+                }
+                return;
+            }
+            if history {
                 return;
             }
             if duplicate(target, hash) {
                 return;
             }
+            let reference = settings::reference_attachments();
             let store = AttachmentStore::load();
             let mut items = Vec::new();
             for path in &paths {
                 let Ok(meta) = fs::metadata(path) else {
                     continue;
                 };
-                if !meta.is_file() || meta.len() > FILE_LIMIT {
+                if !meta.is_file() || (!reference && meta.len() > FILE_LIMIT) {
                     continue;
                 }
                 if let Ok(media) = media_from_path_as_file(&store, path) {
@@ -306,6 +332,10 @@ fn consume_on_paste() {
         }
         records.remove(index)
     };
+    consume_record(record, sequence);
+}
+
+fn consume_record(record: Record, sequence: u32) {
     *JUST_CONSUMED.lock().unwrap() = Some((record.hash, Instant::now()));
     if sequence != 0 {
         LAST_CONSUMED_SEQ.store(sequence, Ordering::Relaxed);
@@ -435,26 +465,54 @@ unsafe extern "system" fn paste_hook(
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let message = wparam.0 as u32;
-        if info.vkCode == VK_V.0 as u32 {
-            if message == WM_KEYDOWN {
-                let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        let up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        let vk = info.vkCode;
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        if vk == VK_V.0 as u32 {
+            let ctrl = key_down(VK_CONTROL);
+            let alt = key_down(VK_MENU);
+            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+            if down {
                 let first = !V_DOWN.swap(true, Ordering::SeqCst);
-                if !injected
-                    && first
-                    && key_down(VK_CONTROL)
-                    && !key_down(VK_SHIFT)
-                    && !key_down(VK_MENU)
-                    && !key_down(VK_LWIN)
-                    && !key_down(VK_RWIN)
-                {
-                    PASTE_PENDING.store(true, Ordering::SeqCst);
+                if !injected {
+                    // Win+V 打开剪贴板历史：之后的历史粘贴没有 Ctrl+V
+                    if win && !ctrl && !alt {
+                        HISTORY_AT.store(now_ms(), Ordering::Relaxed);
+                    }
+                    if first && ctrl && !key_down(VK_SHIFT) && !alt && !win {
+                        PASTE_PENDING.store(true, Ordering::SeqCst);
+                    }
                 }
-            } else if message == WM_KEYUP {
+            } else if up {
                 V_DOWN.store(false, Ordering::SeqCst);
+            }
+        }
+        // 打开 Win+V 又取消后紧接着复制/截图：这次变化是新内容，不是历史粘贴
+        if down && (vk == VK_C.0 as u32 || vk == VK_SNAPSHOT.0 as u32) && !injected {
+            let ctrl = key_down(VK_CONTROL);
+            let alt = key_down(VK_MENU);
+            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+            if vk == VK_SNAPSHOT.0 as u32 || (ctrl && !alt && !win) {
+                HISTORY_AT.store(0, Ordering::Relaxed);
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// 取走“刚打开过 Win+V”的标记：只对紧接着的一次剪贴板变化生效
+fn take_history() -> bool {
+    let now = now_ms();
+    let at = HISTORY_AT.swap(0, Ordering::Relaxed);
+    at != 0 && now.saturating_sub(at) < 30_000
 }
 
 fn key_down(key: VIRTUAL_KEY) -> bool {

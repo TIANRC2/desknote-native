@@ -11,17 +11,18 @@ static PENDING: LazyLock<Mutex<Option<Pending>>> = LazyLock::new(Default::defaul
 static EVENTS: LazyLock<Mutex<Vec<CutEvent>>> = LazyLock::new(Default::default);
 static CTX: LazyLock<Mutex<Option<eframe::egui::Context>>> = LazyLock::new(Default::default);
 
+#[derive(Clone)]
 pub struct CutEvent {
     pub window_id: u64,
-    pub from: Position<usize>,
-    pub to: Position<usize>,
+    pub ranges: Vec<(Position<usize>, Position<usize>)>,
+    pub media: Vec<(usize, usize)>,
     pub doc_hash: u64,
 }
 
 struct Pending {
     window_id: u64,
-    from: Position<usize>,
-    to: Position<usize>,
+    ranges: Vec<(Position<usize>, Position<usize>)>,
+    media: Vec<(usize, usize)>,
     doc_hash: u64,
     sequence: u32,
 }
@@ -38,10 +39,13 @@ pub fn doc_hash(html: &str) -> u64 {
 
 pub fn register(
     window_id: u64,
-    from: Position<usize>,
-    to: Position<usize>,
+    ranges: Vec<(Position<usize>, Position<usize>)>,
+    media: Vec<(usize, usize)>,
     doc_hash: u64,
 ) {
+    if ranges.is_empty() && media.is_empty() {
+        return;
+    }
     if !crate::settings::delete_on_paste() {
         return;
     }
@@ -51,8 +55,8 @@ pub fn register(
     }
     *PENDING.lock().unwrap() = Some(Pending {
         window_id,
-        from,
-        to,
+        ranges,
+        media,
         doc_hash,
         sequence,
     });
@@ -68,8 +72,8 @@ pub fn consume_on_global_paste() {
     }
     EVENTS.lock().unwrap().push(CutEvent {
         window_id: pending.window_id,
-        from: pending.from,
-        to: pending.to,
+        ranges: pending.ranges,
+        media: pending.media,
         doc_hash: pending.doc_hash,
     });
     if let Some(ctx) = CTX.lock().unwrap().as_ref() {
