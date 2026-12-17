@@ -10,15 +10,16 @@ use std::sync::Arc;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontData, FontDefinitions, FontFamily,
-    FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
 use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, Position, RichEdit, Selection};
 
+use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
     media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
 };
-use crate::document::{Cell, Marks, Media, NoteDoc};
+use crate::document::{Cell, FindMatch, Marks, Media, NoteDoc};
 use crate::overview::{Overview, OverviewAction};
 use crate::settings;
 
@@ -36,7 +37,6 @@ const FILE_ATOM_FONT: f32 = 28.0;
 
 #[derive(Clone, Copy)]
 enum Action {
-    New,
     NewWindow,
     Open,
     OpenOverview,
@@ -45,26 +45,41 @@ enum Action {
     Undo,
     Redo,
     Toggle(Mark),
+    DeleteNote,
+    ToggleCollapse,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    OpenFind,
+    Cut,
+    Copy,
+    SelectAll,
 }
 
 #[derive(Clone, Copy)]
 enum Pending {
-    New,
     Open,
     Close,
 }
 
 struct ViewerState {
-    sources: Vec<(String, String)>,
+    sources: Vec<(String, String, usize, usize)>,
     index: usize,
     texture: Option<TextureHandle>,
     failed: bool,
     zoom: f32,
     pan: egui::Vec2,
+    editing: bool,
+    tool: Tool,
+    color: Color32,
+    annotations: Vec<Annotation>,
+    history: Vec<Vec<Annotation>>,
+    future: Vec<Vec<Annotation>>,
+    draft: Option<Annotation>,
 }
 
 impl ViewerState {
-    fn new(sources: Vec<(String, String)>, index: usize) -> Self {
+    fn new(sources: Vec<(String, String, usize, usize)>, index: usize) -> Self {
         Self {
             sources,
             index,
@@ -72,6 +87,13 @@ impl ViewerState {
             failed: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            editing: false,
+            tool: Tool::Pen,
+            color: Color32::from_rgb(17, 17, 17),
+            annotations: Vec::new(),
+            history: Vec::new(),
+            future: Vec::new(),
+            draft: None,
         }
     }
 
@@ -80,6 +102,69 @@ impl ViewerState {
         self.failed = false;
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
+        self.editing = false;
+        self.annotations.clear();
+        self.history.clear();
+        self.future.clear();
+        self.draft = None;
+    }
+
+    fn origin(&self) -> (usize, usize) {
+        let source = &self.sources[self.index];
+        (source.2, source.3)
+    }
+
+    fn push_history(&mut self) {
+        self.history.push(self.annotations.clone());
+        self.future.clear();
+    }
+
+    fn cancel_edit(&mut self) {
+        self.editing = false;
+        self.annotations.clear();
+        self.history.clear();
+        self.future.clear();
+        self.draft = None;
+    }
+
+    fn annotation_color(&self) -> Color32 {
+        if self.tool == Tool::Highlighter {
+            Color32::from_rgba_unmultiplied(255, 214, 10, 110)
+        } else {
+            self.color
+        }
+    }
+
+    fn start_annotation(&mut self, point: Pos2) {
+        self.draft = Some(match self.tool {
+            Tool::Pen | Tool::Highlighter => {
+                Annotation::freehand(self.tool, self.annotation_color(), point)
+            }
+            Tool::Rect => Annotation::shape(ShapeKind::Rect, self.color, point),
+            Tool::Ellipse => Annotation::shape(ShapeKind::Ellipse, self.color, point),
+            Tool::Arrow => Annotation::shape(ShapeKind::Arrow, self.color, point),
+        });
+    }
+
+    fn extend_annotation(&mut self, point: Pos2) {
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        match draft {
+            Annotation::Freehand { points, .. } => {
+                if points.last().is_none_or(|last| last.distance(point) > 0.002) {
+                    points.push(point);
+                }
+            }
+            Annotation::Shape { end, .. } => *end = point,
+        }
+    }
+
+    fn commit_annotation(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            self.push_history();
+            self.annotations.push(draft);
+        }
     }
 }
 
@@ -126,6 +211,20 @@ pub struct DesknoteApp {
     focus_pending: bool,
     is_root: bool,
     quit_requested: bool,
+    zoom: f32,
+    find_open: bool,
+    find_query: String,
+    find_matches: Vec<FindMatch>,
+    find_index: usize,
+    find_focus_pending: bool,
+    find_scroll_pending: bool,
+    collapsed: bool,
+    expanded_size: Option<egui::Vec2>,
+    expanded_maximized: bool,
+    delete_confirm: bool,
+    title_editing: bool,
+    title_draft: String,
+    title_focus_pending: bool,
 }
 
 impl DesknoteApp {
@@ -173,6 +272,20 @@ impl DesknoteApp {
             focus_pending: false,
             is_root,
             quit_requested: false,
+            zoom: 1.0,
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
+            find_focus_pending: false,
+            find_scroll_pending: false,
+            collapsed: false,
+            expanded_size: None,
+            expanded_maximized: false,
+            delete_confirm: false,
+            title_editing: false,
+            title_draft: String::new(),
+            title_focus_pending: false,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -275,7 +388,143 @@ impl DesknoteApp {
         self.dirty = self.doc.to_html() != self.saved_html || self.title != self.saved_title;
     }
 
+    fn refresh_find(&mut self) {
+        if !self.find_open {
+            self.find_matches.clear();
+            self.find_index = 0;
+            return;
+        }
+        let matches = self.doc.find_matches(&self.find_query);
+        if matches != self.find_matches {
+            self.find_matches = matches;
+            self.find_index = 0;
+            self.find_scroll_pending = true;
+        }
+        if self.find_index >= self.find_matches.len() {
+            self.find_index = 0;
+        }
+    }
+
+    fn step_find(&mut self, delta: isize) {
+        if self.find_matches.is_empty() {
+            self.find_index = 0;
+            return;
+        }
+        let len = self.find_matches.len() as isize;
+        self.find_index = (self.find_index as isize + delta).rem_euclid(len) as usize;
+        self.find_scroll_pending = true;
+    }
+
+    fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_index = 0;
+        self.find_scroll_pending = false;
+    }
+
+    fn start_title_edit(&mut self) {
+        self.title_draft = self.title.clone();
+        self.title_editing = true;
+        self.title_focus_pending = true;
+    }
+
+    fn commit_title(&mut self) {
+        if !self.title_editing {
+            return;
+        }
+        self.title_editing = false;
+        let draft = self.title_draft.trim();
+        let display: String = draft
+            .strip_suffix(".html")
+            .or_else(|| draft.strip_suffix(".htm"))
+            .unwrap_or(draft)
+            .trim()
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let display = display.trim();
+        if display.is_empty() || display == self.title {
+            return;
+        }
+        if let Some(path) = self.path.clone() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "html".to_string());
+            let new_path = path.with_file_name(format!("{display}.{ext}"));
+            if new_path != path {
+                if new_path.exists() {
+                    self.message = Some(format!("同名便笺已存在：{}", new_path.display()));
+                    return;
+                }
+                let html = self.doc.to_html();
+                if let Err(error) = fs::rename(&path, &new_path) {
+                    self.message = Some(format!("重命名失败：{error}"));
+                    return;
+                }
+                let _ = self.store.sync_note(&path, "");
+                let _ = self.store.sync_note(&new_path, &html);
+                self.path = Some(new_path);
+            }
+            self.title = display.to_string();
+            self.saved_title = self.title.clone();
+            self.dirty = self.doc.to_html() != self.saved_html;
+        } else {
+            self.title = display.to_string();
+            self.dirty = true;
+        }
+    }
+
+    fn delete_note(&mut self) {
+        if let Some(path) = self.path.clone() {
+            if let Err(error) = fs::remove_file(&path) {
+                if path.exists() {
+                    self.message = Some(format!("删除失败：{error}"));
+                    return;
+                }
+            }
+            let _ = self.store.sync_note(&path, "");
+        }
+        self.new_note();
+        self.message = Some("已删除便笺".to_string());
+    }
+
+    fn toggle_collapse(&mut self, ctx: &egui::Context) {
+        if !self.collapsed {
+            let info = ctx.input(|input| input.viewport().clone());
+            self.expanded_size = info.inner_rect.map(|rect| rect.size());
+            self.expanded_maximized = info.maximized.unwrap_or(false);
+            if self.expanded_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(200.0, 120.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(220.0, 150.0)));
+            self.collapsed = true;
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+            if let Some(size) = self.expanded_size.take() {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(640.0, 480.0)));
+            if self.expanded_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            self.collapsed = false;
+        }
+        ctx.request_repaint();
+    }
+
     fn new_note(&mut self) {
+        self.close_find();
+        self.title_editing = false;
         self.textures.clear();
         self.doc = NoteDoc::empty();
         self.path = None;
@@ -306,6 +555,8 @@ impl DesknoteApp {
     fn load_note_path(&mut self, path: &Path) {
         match fs::read_to_string(path) {
             Ok(html) => {
+                self.close_find();
+                self.title_editing = false;
                 self.textures.clear();
                 self.doc = NoteDoc::from_html(&html);
                 self.title = path
@@ -476,8 +727,9 @@ impl DesknoteApp {
     fn image_texture(&mut self, ctx: &egui::Context, src: &str) -> Option<TextureHandle> {
         if !self.textures.contains_key(src) {
             let scale = ctx.pixels_per_point().clamp(1.0, 2.0);
-            let max_w = (IMAGE_BOX_W * scale).round() as u32;
-            let max_h = (IMAGE_BOX_H * scale).round() as u32;
+            let zoom = if self.collapsed { self.zoom * 0.7 } else { self.zoom };
+            let max_w = (IMAGE_BOX_W * zoom * scale).round() as u32;
+            let max_h = (IMAGE_BOX_H * zoom * scale).round() as u32;
             let handle = self
                 .store
                 .load_thumbnail(src, max_w, max_h)
@@ -519,31 +771,49 @@ impl DesknoteApp {
         }
     }
 
-    fn collect_image_sources(&self) -> Vec<(String, String)> {
+    fn collect_image_sources(&self) -> Vec<(String, String, usize, usize)> {
         let mut out = Vec::new();
         for p in 0..self.doc.paragraph_count() {
             let Some(cells) = self.doc.paragraph_cells(p) else {
                 continue;
             };
-            for cell in cells {
+            for (offset, cell) in cells.iter().enumerate() {
                 if let Cell::Media(Media::Image { src, alt }, _) = cell {
-                    out.push((src.clone(), alt.clone()));
+                    out.push((src.clone(), alt.clone(), p, offset));
                 }
             }
         }
         out
     }
 
-    fn open_viewer_for(&mut self, src: &str) {
+    fn open_viewer_for(&mut self, src: &str, paragraph: usize, offset: usize) {
         let sources = self.collect_image_sources();
         if sources.is_empty() {
             return;
         }
         let index = sources
             .iter()
-            .position(|(candidate, _)| candidate == src)
+            .position(|(candidate, _, p, o)| {
+                candidate == src && *p == paragraph && *o == offset
+            })
+            .or_else(|| sources.iter().position(|(candidate, _, _, _)| candidate == src))
             .unwrap_or(0);
         self.viewer = Some(ViewerState::new(sources, index));
+    }
+
+    fn save_annotated_image(
+        &self,
+        src: &str,
+        annotations: &[Annotation],
+    ) -> Result<String, String> {
+        let (mut image, _) = self
+            .store
+            .load_full(src, 4096)
+            .ok_or_else(|| "无法读取原图".to_string())?;
+        crate::annotate::rasterize(&mut image, annotations);
+        let png = crate::annotate::encode_png(&image)?;
+        let key = self.store.import_bytes(&png)?;
+        Ok(format!("attachment://{key}"))
     }
 
     fn show_viewer(&mut self, ui: &mut Ui) {
@@ -559,18 +829,27 @@ impl DesknoteApp {
                 input.consume_key(Modifiers::default(), Key::ArrowRight),
             )
         });
-        let mut close = esc;
-        if prev && viewer.index > 0 {
-            viewer.index -= 1;
-            viewer.reset();
+        let mut close = false;
+        if esc {
+            if viewer.editing {
+                viewer.cancel_edit();
+            } else {
+                close = true;
+            }
         }
-        if next && viewer.index + 1 < viewer.sources.len() {
-            viewer.index += 1;
-            viewer.reset();
+        if !viewer.editing {
+            if prev && viewer.index > 0 {
+                viewer.index -= 1;
+                viewer.reset();
+            }
+            if next && viewer.index + 1 < viewer.sources.len() {
+                viewer.index += 1;
+                viewer.reset();
+            }
         }
         if viewer.texture.is_none() && !viewer.failed {
             let src = viewer.sources[viewer.index].0.clone();
-            let max_side = ctx.input(|input| input.max_texture_side).min(4096) as u32;
+            let max_side = ctx.input(|input| input.max_texture_side).min(2048) as u32;
             match self.store.load_full(&src, max_side) {
                 Some((image, size)) => {
                     let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
@@ -586,6 +865,7 @@ impl DesknoteApp {
 
         let mut prev_clicked = false;
         let mut next_clicked = false;
+        let mut save_annotation = false;
         egui::Area::new(Id::unique(("image-viewer", self.instance_id)))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -599,43 +879,57 @@ impl DesknoteApp {
                     Id::unique(("viewer-canvas", self.instance_id)),
                     Sense::click_and_drag(),
                 );
-                if response.dragged() {
-                    viewer.pan += response.drag_delta();
-                }
-                if response.double_clicked() {
-                    viewer.zoom = 1.0;
-                    viewer.pan = egui::Vec2::ZERO;
+                if !viewer.editing {
+                    if response.dragged() {
+                        viewer.pan += response.drag_delta();
+                    }
+                    if response.double_clicked() {
+                        viewer.zoom = 1.0;
+                        viewer.pan = egui::Vec2::ZERO;
+                    }
                 }
                 if response.hovered() {
                     let scroll = ui.input(|input| input.smooth_scroll_delta.y);
                     if scroll != 0.0 {
                         viewer.zoom = (viewer.zoom * (1.0 + scroll * 0.0015)).clamp(0.2, 16.0);
                     }
-                    ui.ctx().set_cursor_icon(if response.dragged() {
-                        egui::CursorIcon::Grabbing
-                    } else {
-                        egui::CursorIcon::Grab
-                    });
+                    if !viewer.editing {
+                        ui.ctx().set_cursor_icon(if response.dragged() {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
                 }
                 let content_area = Rect::from_min_max(
                     screen.min + egui::vec2(0.0, 44.0),
-                    screen.max - egui::vec2(0.0, 28.0),
+                    screen.max
+                        - egui::vec2(0.0, if viewer.editing { 96.0 } else { 28.0 }),
                 );
-                if let Some(texture) = &viewer.texture {
+                let image_rect = viewer.texture.as_ref().and_then(|texture| {
                     let [tw, th] = texture.size();
-                    if tw > 0 && th > 0 {
-                        let fit = (content_area.width() / tw as f32)
-                            .min(content_area.height() / th as f32)
-                            .min(1.0);
-                        let scale = fit * viewer.zoom;
-                        let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
-                        let rect = Rect::from_center_size(content_area.center() + viewer.pan, size);
-                        painter.image(
-                            texture.id(),
-                            rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                    if tw == 0 || th == 0 {
+                        return None;
+                    }
+                    let fit = (content_area.width() / tw as f32)
+                        .min(content_area.height() / th as f32)
+                        .min(1.0);
+                    let scale = fit * viewer.zoom;
+                    let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
+                    Some(Rect::from_center_size(content_area.center() + viewer.pan, size))
+                });
+                if let (Some(texture), Some(rect)) = (&viewer.texture, image_rect) {
+                    painter.image(
+                        texture.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    for annotation in &viewer.annotations {
+                        crate::annotate::paint(&painter, rect, annotation);
+                    }
+                    if let Some(draft) = &viewer.draft {
+                        crate::annotate::paint(&painter, rect, draft);
                     }
                 } else if viewer.failed {
                     painter.text(
@@ -654,9 +948,43 @@ impl DesknoteApp {
                         Color32::WHITE,
                     );
                 }
+                if viewer.editing {
+                    if let Some(rect) = image_rect {
+                        let area = ui.interact(
+                            rect,
+                            Id::unique(("viewer-annotate", self.instance_id)),
+                            Sense::click_and_drag(),
+                        );
+                        let normalize = |pos: Pos2| {
+                            Pos2::new(
+                                ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0),
+                                ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0),
+                            )
+                        };
+                        if area.drag_started() {
+                            if let Some(pos) = area.interact_pointer_pos() {
+                                viewer.start_annotation(normalize(pos));
+                            }
+                        }
+                        if area.dragged() {
+                            if let Some(pos) = area.interact_pointer_pos() {
+                                viewer.extend_annotation(normalize(pos));
+                            }
+                        }
+                        if area.drag_stopped() {
+                            viewer.commit_annotation();
+                        }
+                        if area.clicked() {
+                            if let Some(pos) = area.interact_pointer_pos() {
+                                viewer.start_annotation(normalize(pos));
+                                viewer.commit_annotation();
+                            }
+                        }
+                    }
+                }
                 painter.text(
-                    screen.min + egui::vec2(16.0, 16.0),
-                    Align2::LEFT_TOP,
+                    Pos2::new(screen.center().x, screen.min.y + 16.0),
+                    Align2::CENTER_TOP,
                     format!(
                         "{} / {}   {:.0}%",
                         viewer.index + 1,
@@ -669,50 +997,203 @@ impl DesknoteApp {
                 painter.text(
                     Pos2::new(screen.center().x, screen.max.y - 12.0),
                     Align2::CENTER_BOTTOM,
-                    "滚轮缩放 · 拖动平移 · ← / → 切换 · Esc 关闭",
+                    if viewer.editing {
+                        "拖动标注 · 滚轮缩放 · Esc 取消"
+                    } else {
+                        "滚轮缩放 · 拖动平移 · ← / → 切换 · Esc 关闭"
+                    },
                     FontId::proportional(13.0),
                     Color32::from_white_alpha(190),
                 );
                 let button_fill = Color32::from_black_alpha(110);
+                let toolbar_fill = Color32::from_rgb(38, 38, 44);
                 let top = screen.min.y + 10.0;
+                let edit_label = if viewer.editing { "完成标注" } else { "编辑" };
                 if ui
                     .put(
                         Rect::from_min_size(
-                            Pos2::new(screen.min.x + 220.0, top),
-                            egui::vec2(64.0, 28.0),
+                            Pos2::new(screen.min.x + 16.0, top),
+                            egui::vec2(84.0, 28.0),
                         ),
-                        egui::Button::new(RichText::new("上一张").color(Color32::WHITE))
-                            .fill(button_fill),
+                        egui::Button::new(RichText::new(edit_label).color(Color32::WHITE))
+                            .fill(if viewer.editing {
+                                Color32::from_rgb(11, 99, 246)
+                            } else {
+                                button_fill
+                            }),
                     )
                     .clicked()
                 {
-                    prev_clicked = true;
+                    if viewer.editing {
+                        if viewer.annotations.is_empty() {
+                            viewer.cancel_edit();
+                        } else {
+                            save_annotation = true;
+                        }
+                    } else {
+                        viewer.editing = true;
+                        viewer.draft = None;
+                    }
                 }
-                if ui
-                    .put(
-                        Rect::from_min_size(
-                            Pos2::new(screen.min.x + 290.0, top),
-                            egui::vec2(64.0, 28.0),
-                        ),
-                        egui::Button::new(RichText::new("下一张").color(Color32::WHITE))
-                            .fill(button_fill),
-                    )
-                    .clicked()
-                {
-                    next_clicked = true;
+                if !viewer.editing {
+                    if ui
+                        .put(
+                            Rect::from_min_size(
+                                Pos2::new(screen.min.x + 220.0, top),
+                                egui::vec2(64.0, 28.0),
+                            ),
+                            egui::Button::new(RichText::new("上一张").color(Color32::WHITE))
+                                .fill(button_fill),
+                        )
+                        .clicked()
+                    {
+                        prev_clicked = true;
+                    }
+                    if ui
+                        .put(
+                            Rect::from_min_size(
+                                Pos2::new(screen.min.x + 290.0, top),
+                                egui::vec2(64.0, 28.0),
+                            ),
+                            egui::Button::new(RichText::new("下一张").color(Color32::WHITE))
+                                .fill(button_fill),
+                        )
+                        .clicked()
+                    {
+                        next_clicked = true;
+                    }
                 }
+                let close_label = if viewer.editing { "取消" } else { "关闭" };
                 if ui
                     .put(
                         Rect::from_min_size(
                             Pos2::new(screen.max.x - 76.0, top),
                             egui::vec2(64.0, 28.0),
                         ),
-                        egui::Button::new(RichText::new("关闭").color(Color32::WHITE))
+                        egui::Button::new(RichText::new(close_label).color(Color32::WHITE))
                             .fill(button_fill),
                     )
                     .clicked()
                 {
-                    close = true;
+                    if viewer.editing {
+                        viewer.cancel_edit();
+                    } else {
+                        close = true;
+                    }
+                }
+                if viewer.editing {
+                    let y = screen.max.y - 68.0;
+                    let mut x = screen.center().x - 316.0;
+                    let tools = [
+                        ("画笔", Tool::Pen),
+                        ("荧光", Tool::Highlighter),
+                        ("矩形", Tool::Rect),
+                        ("椭圆", Tool::Ellipse),
+                        ("箭头", Tool::Arrow),
+                    ];
+                    for (label, tool) in tools {
+                        let active = viewer.tool == tool;
+                        if ui
+                            .put(
+                                Rect::from_min_size(pos2(x, y), egui::vec2(58.0, 28.0)),
+                                egui::Button::new(label).fill(if active {
+                                    Color32::from_rgb(11, 99, 246)
+                                } else {
+                                    toolbar_fill
+                                }),
+                            )
+                            .clicked()
+                        {
+                            viewer.tool = tool;
+                        }
+                        x += 62.0;
+                    }
+                    x += 6.0;
+                    let colors = [
+                        Color32::from_rgb(17, 17, 17),
+                        Color32::from_rgb(255, 59, 48),
+                        Color32::from_rgb(255, 149, 0),
+                        Color32::from_rgb(52, 199, 89),
+                        Color32::from_rgb(0, 122, 255),
+                    ];
+                    for color in colors {
+                        let active = viewer.color == color;
+                        if ui
+                            .put(
+                                Rect::from_min_size(pos2(x, y + 3.0), egui::vec2(22.0, 22.0)),
+                                egui::Button::new("").fill(color).stroke(Stroke::new(
+                                    if active { 2.0 } else { 1.0 },
+                                    if active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_white_alpha(60)
+                                    },
+                                )),
+                            )
+                            .clicked()
+                        {
+                            viewer.color = color;
+                        }
+                        x += 26.0;
+                    }
+                    x += 8.0;
+                    let can_undo = !viewer.history.is_empty();
+                    let can_redo = !viewer.future.is_empty();
+                    let can_clear = !viewer.annotations.is_empty();
+                    if ui
+                        .put(
+                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            egui::Button::new(RichText::new("撤销").color(if can_undo {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(90)
+                            }))
+                            .fill(toolbar_fill),
+                        )
+                        .clicked()
+                        && can_undo
+                    {
+                        viewer.future.push(viewer.annotations.clone());
+                        if let Some(previous) = viewer.history.pop() {
+                            viewer.annotations = previous;
+                        }
+                    }
+                    x += 56.0;
+                    if ui
+                        .put(
+                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            egui::Button::new(RichText::new("重做").color(if can_redo {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(90)
+                            }))
+                            .fill(toolbar_fill),
+                        )
+                        .clicked()
+                        && can_redo
+                    {
+                        viewer.history.push(viewer.annotations.clone());
+                        if let Some(next) = viewer.future.pop() {
+                            viewer.annotations = next;
+                        }
+                    }
+                    x += 56.0;
+                    if ui
+                        .put(
+                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            egui::Button::new(RichText::new("清空").color(if can_clear {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(90)
+                            }))
+                            .fill(toolbar_fill),
+                        )
+                        .clicked()
+                        && can_clear
+                    {
+                        viewer.push_history();
+                        viewer.annotations.clear();
+                    }
                 }
             });
         if prev_clicked && viewer.index > 0 {
@@ -723,17 +1204,61 @@ impl DesknoteApp {
             viewer.index += 1;
             viewer.reset();
         }
+        if save_annotation {
+            let (paragraph, offset) = viewer.origin();
+            let old_src = viewer.sources[viewer.index].0.clone();
+            match self.save_annotated_image(&old_src, &viewer.annotations) {
+                Ok(new_src) => {
+                    if self.doc.replace_image_src(paragraph, offset, &new_src) {
+                        self.editor.document_replaced();
+                        self.textures.remove(&old_src);
+                        viewer.sources[viewer.index].0 = new_src;
+                        viewer.reset();
+                        self.changed = true;
+                        self.recompute_dirty();
+                        self.message = Some("标注已保存".to_string());
+                    } else {
+                        self.message = Some("保存标注失败：找不到图片".to_string());
+                    }
+                }
+                Err(error) => self.message = Some(format!("保存标注失败：{error}")),
+            }
+        }
         if !close {
             self.viewer = Some(viewer);
         }
     }
 
-    fn draw_paragraph(&mut self, ui: &mut Ui, index: usize, width: f32, ink: Color32) {
+    fn draw_paragraph(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        width: f32,
+        ink: Color32,
+        matches: &[FindMatch],
+    ) {
         let cells: Vec<Cell> = self
             .doc
             .paragraph_cells(index)
             .unwrap_or(&[])
             .to_vec();
+        let scale = if self.collapsed { self.zoom * 0.7 } else { self.zoom };
+        let text_size = TEXT_SIZE * scale;
+        let line_height = LINE_HEIGHT * scale;
+        let para_matches: Vec<(usize, usize, bool)> = matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.paragraph == index)
+            .map(|(i, m)| (m.start, m.end, i == self.find_index))
+            .collect();
+        let highlight_at = |offset: usize| -> u8 {
+            for (start, end, active) in &para_matches {
+                if *start <= offset && offset < *end {
+                    return if *active { 2 } else { 1 };
+                }
+            }
+            0
+        };
         let mut job = ParagraphJob::new(LayoutJob {
             wrap: TextWrapping {
                 max_width: width,
@@ -751,41 +1276,66 @@ impl DesknoteApp {
                         Media::Image { .. } => job.atom(
                             IMAGE_ATOM,
                             1,
-                            atom_format(IMAGE_ATOM_FONT, IMAGE_BOX_H),
+                            atom_format(IMAGE_ATOM_FONT * scale, IMAGE_BOX_H * scale),
                         ),
                         Media::File { .. } => job.atom(
                             FILE_ATOM,
                             1,
-                            atom_format(FILE_ATOM_FONT, FILE_BOX_H),
+                            atom_format(FILE_ATOM_FONT * scale, FILE_BOX_H * scale),
                         ),
                     }
                     i += 1;
                 }
                 Cell::Text(_, marks, _) => {
                     let marks = *marks;
+                    let highlight = highlight_at(i);
                     let mut run = String::new();
                     while i < cells.len() {
                         match &cells[i] {
-                            Cell::Text(c, m, _) if *m == marks => {
+                            Cell::Text(c, m, _) if *m == marks && highlight_at(i) == highlight => {
                                 run.push(*c);
                                 i += 1;
                             }
                             _ => break,
                         }
                     }
-                    job.text(&run, text_format(marks, ink));
+                    let mut format = text_format(marks, ink, text_size, line_height);
+                    match highlight {
+                        1 => format.background = Color32::from_rgb(255, 235, 150),
+                        2 => format.background = Color32::from_rgb(255, 190, 80),
+                        _ => {}
+                    }
+                    job.text(&run, format);
                 }
             }
         }
         if job.is_empty() {
-            job.atom(" ", 0, text_format(Marks::default(), ink));
+            job.atom(
+                " ",
+                0,
+                text_format(Marks::default(), ink, text_size, line_height),
+            );
         }
         let (job, map) = job.into_parts();
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        let height = galley.size().y.max(LINE_HEIGHT);
+        let height = galley.size().y.max(line_height);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
         let origin = rect.min;
+        if self.find_scroll_pending {
+            if let Some(active) = matches.get(self.find_index) {
+                if active.paragraph == index {
+                    if let Some(target) = galley_range_rect(&galley, active.start, active.end) {
+                        let target = target.translate(origin.to_vec2());
+                        ui.scroll_to_rect(
+                            target.expand2(egui::vec2(0.0, 80.0)),
+                            Some(Align::Center),
+                        );
+                    }
+                    self.find_scroll_pending = false;
+                }
+            }
+        }
         let atom_rects: Vec<(Rect, Media, usize)> = media_cells
             .into_iter()
             .filter_map(|(offset, media)| {
@@ -801,6 +1351,32 @@ impl DesknoteApp {
             origin,
         };
         self.editor.paragraph(ui, &response, &index, laid);
+        let mut menu_action: Option<Action> = None;
+        let has_selection = self
+            .editor
+            .selection()
+            .is_some_and(|selection| !selection.is_caret());
+        response.context_menu(|ui| {
+            if ui
+                .add_enabled(has_selection, egui::Button::new("剪切    Ctrl+X"))
+                .clicked()
+            {
+                menu_action = Some(Action::Cut);
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("复制    Ctrl+C"))
+                .clicked()
+            {
+                menu_action = Some(Action::Copy);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("全选    Ctrl+A").clicked() {
+                menu_action = Some(Action::SelectAll);
+                ui.close();
+            }
+        });
         let selection = self.editor.selection().cloned();
         for (atom_rect, media, offset) in atom_rects {
             self.paint_media(ui, atom_rect, &media, index, offset, selection.as_ref());
@@ -813,7 +1389,7 @@ impl DesknoteApp {
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if media_response.clicked() {
                 match &media {
-                    Media::Image { src, .. } => self.open_viewer_for(src),
+                    Media::Image { src, .. } => self.open_viewer_for(src, index, offset),
                     Media::File { .. } => self.open_media_file(&media),
                 }
             }
@@ -835,7 +1411,7 @@ impl DesknoteApp {
             if let Some(action) = menu_action {
                 match action {
                     MediaMenuAction::Open => match &media {
-                        Media::Image { src, .. } => self.open_viewer_for(src),
+                        Media::Image { src, .. } => self.open_viewer_for(src, index, offset),
                         Media::File { .. } => self.open_media_file(&media),
                     },
                     MediaMenuAction::Reveal => self.reveal_media(&media),
@@ -848,6 +1424,9 @@ impl DesknoteApp {
                     },
                 }
             }
+        }
+        if let Some(action) = menu_action {
+            self.run_action(ui, action);
         }
     }
 
@@ -969,7 +1548,7 @@ impl DesknoteApp {
         }
     }
 
-    fn copy_selection_now(&mut self, ui: &Ui) {
+    fn copy_selection_now(&mut self, ui: &Ui, register_delete: bool) {
         let Some(selection) = self.editor.selection().cloned() else {
             return;
         };
@@ -993,8 +1572,39 @@ impl DesknoteApp {
             return;
         };
         crate::clipboard::SYSTEM_CLIPBOARD.put(ui.ctx(), &text, Some(&html));
-        self.register_pending_delete(&from, &to);
+        if register_delete {
+            self.register_pending_delete(&from, &to);
+        }
         self.message = Some("已复制".to_string());
+    }
+
+    fn cut_selection_now(&mut self, ui: &Ui) {
+        self.copy_selection_now(ui, false);
+        let Some(selection) = self.editor.selection().cloned() else {
+            return;
+        };
+        if selection.is_caret() {
+            return;
+        }
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (from, to) = if anchor <= focus {
+            (selection.anchor, selection.focus)
+        } else {
+            (selection.focus, selection.anchor)
+        };
+        if self.doc.remove_range(&from, &to) {
+            self.restore_after_doc_change();
+            self.changed = true;
+            self.message = Some("已剪切".to_string());
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.editor.select(Selection {
+            anchor: self.doc.caret_at_start().anchor,
+            focus: self.doc.end_position(),
+        });
     }
 
     fn paste_history_entry(&mut self, entry: &crate::history::HistoryEntry) {
@@ -1039,13 +1649,6 @@ impl DesknoteApp {
                 self.settings_autostart = settings::autostart_enabled();
                 self.settings_open = true;
             }
-            Action::New => {
-                if self.dirty {
-                    self.confirm = Some(Pending::New);
-                } else {
-                    self.new_note();
-                }
-            }
             Action::Open => {
                 if self.dirty {
                     self.confirm = Some(Pending::Open);
@@ -1070,6 +1673,36 @@ impl DesknoteApp {
                 if self.editor.toggle(&mut self.doc, mark) {
                     self.changed = true;
                 }
+            }
+            Action::DeleteNote => {
+                self.delete_confirm = true;
+            }
+            Action::ToggleCollapse => {
+                self.toggle_collapse(ui.ctx());
+            }
+            Action::ZoomIn => {
+                self.zoom = clamp_zoom(self.zoom + 0.1);
+            }
+            Action::ZoomOut => {
+                self.zoom = clamp_zoom(self.zoom - 0.1);
+            }
+            Action::ZoomReset => {
+                self.zoom = 1.0;
+            }
+            Action::OpenFind => {
+                self.find_open = true;
+                self.find_focus_pending = true;
+                self.find_scroll_pending = true;
+                self.refresh_find();
+            }
+            Action::Cut => {
+                self.cut_selection_now(ui);
+            }
+            Action::Copy => {
+                self.copy_selection_now(ui, true);
+            }
+            Action::SelectAll => {
+                self.select_all();
             }
         }
         ui.ctx().request_repaint();
@@ -1446,6 +2079,44 @@ impl DesknoteApp {
         }
     }
 
+    fn show_delete_confirm(&mut self, ui: &Ui) {
+        if !self.delete_confirm {
+            return;
+        }
+        let mut choice: Option<bool> = None;
+        egui::Modal::new(Id::unique(("delete-note-confirm", self.instance_id))).show(
+            ui.ctx(),
+            |ui| {
+                ui.set_width(340.0);
+                ui.heading("删除便笺");
+                ui.add_space(6.0);
+                if self.path.is_some() {
+                    ui.label("确定删除这个便笺吗？本地文件也会一起删除，且无法恢复。");
+                } else {
+                    ui.label("确定删除这个便笺吗？内容无法恢复。");
+                }
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("取消").clicked() {
+                        choice = Some(false);
+                    }
+                    let delete_button =
+                        egui::Button::new(RichText::new("删除").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(225, 72, 62));
+                    if ui.add(delete_button).clicked() {
+                        choice = Some(true);
+                    }
+                });
+            },
+        );
+        if let Some(confirm) = choice {
+            self.delete_confirm = false;
+            if confirm {
+                self.delete_note();
+            }
+        }
+    }
+
     fn show_confirm(&mut self, ui: &Ui) {
         let Some(pending) = self.confirm else {
             return;
@@ -1470,7 +2141,6 @@ impl DesknoteApp {
             self.confirm = None;
             if discard {
                 match pending {
-                    Pending::New => self.new_note(),
                     Pending::Open => {
                         self.open_note();
                     }
@@ -1515,7 +2185,7 @@ impl DesknoteApp {
         }
         let focused = self.editor.has_focus(ui.ctx());
         if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
-            self.copy_selection_now(ui);
+            self.copy_selection_now(ui, true);
         }
         if focused {
             if let Some(entry) = crate::history::take_self_paste() {
@@ -1524,7 +2194,8 @@ impl DesknoteApp {
         }
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
-        let dialog_open = self.settings_open || self.confirm.is_some();
+        let dialog_open =
+            self.settings_open || self.confirm.is_some() || self.delete_confirm;
         ui.input_mut(|input| {
             if dialog_open {
                 return;
@@ -1538,6 +2209,9 @@ impl DesknoteApp {
             if input.consume_key(shift, Key::O) {
                 actions.push(Action::OpenOverview);
             }
+            if input.consume_key(shift, Key::M) {
+                actions.push(Action::ToggleCollapse);
+            }
             if input.consume_key(Modifiers::COMMAND, Key::S) {
                 actions.push(Action::Save);
             }
@@ -1546,6 +2220,35 @@ impl DesknoteApp {
             }
             if input.consume_key(Modifiers::COMMAND, Key::N) {
                 actions.push(Action::NewWindow);
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::F) {
+                if self.collapsed {
+                    actions.push(Action::ToggleCollapse);
+                }
+                actions.push(Action::OpenFind);
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::Plus)
+                || input.consume_key(Modifiers::COMMAND, Key::Equals)
+            {
+                actions.push(Action::ZoomIn);
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::Minus) {
+                actions.push(Action::ZoomOut);
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::Num0) {
+                actions.push(Action::ZoomReset);
+            }
+            if self.find_open {
+                let find_focused = ui.ctx().memory(|memory| {
+                    memory.has_focus(Id::unique(("find-input", self.instance_id)))
+                });
+                if input.consume_key(Modifiers::default(), Key::Escape) {
+                    self.close_find();
+                } else if find_focused && input.consume_key(shift, Key::Enter) {
+                    self.step_find(-1);
+                } else if find_focused && input.consume_key(Modifiers::default(), Key::Enter) {
+                    self.step_find(1);
+                }
             }
             if editor_focused {
                 if input.consume_key(shift, Key::Z)
@@ -1557,111 +2260,273 @@ impl DesknoteApp {
                 }
             }
         });
+        if !dialog_open && !self.viewer.is_some() {
+            let zoom_delta = ui.input(|input| input.zoom_delta());
+            if (zoom_delta - 1.0).abs() > 0.001 {
+                self.zoom = clamp_zoom(self.zoom * zoom_delta);
+            }
+        }
 
         if self.handle_media_events(ui) {
             self.changed = true;
         }
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let title_response = ui.add(
-                    TextEdit::singleline(&mut self.title)
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::proportional(17.0))
-                        .desired_width(220.0),
-                );
-                if title_response.changed() {
-                    self.changed = true;
-                }
-                ui.separator();
-                if ui.button("新建").clicked() {
-                    actions.push(Action::New);
-                }
-                if ui.button("新窗口").clicked() {
-                    actions.push(Action::NewWindow);
-                }
-                if ui.button("打开").clicked() {
-                    actions.push(Action::Open);
-                }
-                if ui.button("保存").clicked() {
-                    actions.push(Action::Save);
-                }
-                ui.separator();
-                let bold = self.editor.marked(&self.doc, Mark::Bold) == Some(true);
-                if ui.selectable_label(bold, RichText::new("B").strong()).clicked() {
-                    actions.push(Action::Toggle(Mark::Bold));
-                }
-                let italic = self.editor.marked(&self.doc, Mark::Italic) == Some(true);
-                if ui
-                    .selectable_label(italic, RichText::new("I").italics())
-                    .clicked()
-                {
-                    actions.push(Action::Toggle(Mark::Italic));
-                }
-                let underline = self.editor.marked(&self.doc, Mark::Underline) == Some(true);
-                if ui
-                    .selectable_label(underline, RichText::new("U").underline())
-                    .clicked()
-                {
-                    actions.push(Action::Toggle(Mark::Underline));
-                }
-                let strike = self.editor.marked(&self.doc, Mark::Strike) == Some(true);
-                if ui
-                    .selectable_label(strike, RichText::new("S").strikethrough())
-                    .clicked()
-                {
-                    actions.push(Action::Toggle(Mark::Strike));
-                }
-                ui.separator();
-                if ui.button("撤销").clicked() {
-                    actions.push(Action::Undo);
-                }
-                if ui.button("重做").clicked() {
-                    actions.push(Action::Redo);
-                }
-                ui.separator();
-                if ui.button("全部便笺").clicked() {
-                    actions.push(Action::OpenOverview);
-                }
-                if ui.button("设置").clicked() {
-                    actions.push(Action::OpenSettings);
-                }
-            });
-            ui.add_space(4.0);
-        });
+        let selection_info = self
+            .editor
+            .selection()
+            .cloned()
+            .map(|selection| self.doc.selection_info(&selection))
+            .unwrap_or((0, 0, 0));
+        let mut selection_parts = Vec::new();
+        if selection_info.0 > 0 {
+            selection_parts.push(format!("{} 个字符", selection_info.0));
+        }
+        if selection_info.1 > 0 {
+            selection_parts.push(format!("{} 张图片", selection_info.1));
+        }
+        if selection_info.2 > 0 {
+            selection_parts.push(format!("{} 个文件", selection_info.2));
+        }
+        let selection_label = if selection_parts.is_empty() {
+            String::new()
+        } else {
+            format!("选中 {}", selection_parts.join(" · "))
+        };
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let file = self
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "尚未保存".to_string());
-                ui.label(RichText::new(file).small());
-                if self.dirty {
-                    ui.label(
-                        RichText::new("● 未保存")
-                            .small()
-                            .color(Color32::from_rgb(196, 50, 43)),
+        let mut title_commit = false;
+        let mut title_cancel = false;
+        if self.collapsed {
+            egui::Panel::top("collapse-grip")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let (_, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 14.0),
+                        Sense::click_and_drag(),
                     );
-                } else {
-                    ui.label(RichText::new("已保存").small().weak());
-                }
-                if let Some(message) = &self.message {
+                    if response.drag_started() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                });
+        } else {
+            egui::Panel::top("toolbar").show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if self.title_editing {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.title_draft)
+                                .id(Id::unique(("title-edit", self.instance_id)))
+                                .frame(egui::Frame::NONE)
+                                .font(FontId::proportional(17.0))
+                                .desired_width(200.0),
+                        );
+                        if self.title_focus_pending {
+                            response.request_focus();
+                            self.title_focus_pending = false;
+                        }
+                        if ui.input(|input| input.key_pressed(Key::Escape)) {
+                            title_cancel = true;
+                        } else if ui.input(|input| input.key_pressed(Key::Enter))
+                            || response.lost_focus()
+                        {
+                            title_commit = true;
+                        }
+                    } else {
+                        let response = ui.add(
+                            egui::Label::new(RichText::new(&self.title).size(17.0).strong())
+                                .sense(Sense::click()),
+                        );
+                        if response.double_clicked() {
+                            self.start_title_edit();
+                        }
+                        response.on_hover_text("双击重命名");
+                    }
                     ui.separator();
-                    ui.label(RichText::new(message).small());
-                }
+                    if ui
+                        .button("新窗口")
+                        .on_hover_text("新建窗口 (Ctrl+N)")
+                        .clicked()
+                    {
+                        actions.push(Action::NewWindow);
+                    }
+                    if ui.button("打开").on_hover_text("打开 (Ctrl+O)").clicked() {
+                        actions.push(Action::Open);
+                    }
+                    if ui.button("保存").on_hover_text("保存 (Ctrl+S)").clicked() {
+                        actions.push(Action::Save);
+                    }
+                    if ui.button("全部便笺").clicked() {
+                        actions.push(Action::OpenOverview);
+                    }
+                    ui.separator();
+                    let bold = self.editor.marked(&self.doc, Mark::Bold) == Some(true);
+                    if ui.selectable_label(bold, RichText::new("B").strong()).clicked() {
+                        actions.push(Action::Toggle(Mark::Bold));
+                    }
+                    let italic = self.editor.marked(&self.doc, Mark::Italic) == Some(true);
+                    if ui
+                        .selectable_label(italic, RichText::new("I").italics())
+                        .clicked()
+                    {
+                        actions.push(Action::Toggle(Mark::Italic));
+                    }
+                    let underline = self.editor.marked(&self.doc, Mark::Underline) == Some(true);
+                    if ui
+                        .selectable_label(underline, RichText::new("U").underline())
+                        .clicked()
+                    {
+                        actions.push(Action::Toggle(Mark::Underline));
+                    }
+                    let strike = self.editor.marked(&self.doc, Mark::Strike) == Some(true);
+                    if ui
+                        .selectable_label(strike, RichText::new("S").strikethrough())
+                        .clicked()
+                    {
+                        actions.push(Action::Toggle(Mark::Strike));
+                    }
+                    ui.separator();
+                    if ui.button("撤销").clicked() {
+                        actions.push(Action::Undo);
+                    }
+                    if ui.button("重做").clicked() {
+                        actions.push(Action::Redo);
+                    }
+                    ui.separator();
+                    if self.find_open {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.find_query)
+                                .id(Id::unique(("find-input", self.instance_id)))
+                                .hint_text("查找")
+                                .desired_width(150.0),
+                        );
+                        if self.find_focus_pending {
+                            response.request_focus();
+                            self.find_focus_pending = false;
+                        }
+                        if response.changed() {
+                            self.find_matches = self.doc.find_matches(&self.find_query);
+                            self.find_index = 0;
+                            self.find_scroll_pending = true;
+                        }
+                        let count = if self.find_query.is_empty() {
+                            String::new()
+                        } else if self.find_matches.is_empty() {
+                            "无结果".to_string()
+                        } else {
+                            format!("{}/{}", self.find_index + 1, self.find_matches.len())
+                        };
+                        ui.label(RichText::new(count).small().weak());
+                        if ui.button("↑").on_hover_text("上一个 (Shift+Enter)").clicked() {
+                            self.step_find(-1);
+                        }
+                        if ui.button("↓").on_hover_text("下一个 (Enter)").clicked() {
+                            self.step_find(1);
+                        }
+                        if ui.button("×").on_hover_text("关闭查找 (Esc)").clicked() {
+                            self.close_find();
+                        }
+                    } else if ui
+                        .button("查找")
+                        .on_hover_text("查找 (Ctrl+F)")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenFind);
+                    }
+                    ui.separator();
+                    if ui.button("−").on_hover_text("缩小 (Ctrl+-)").clicked() {
+                        actions.push(Action::ZoomOut);
+                    }
+                    if ui
+                        .button(format!("{:.0}%", self.zoom * 100.0))
+                        .on_hover_text("重置缩放 (Ctrl+0)")
+                        .clicked()
+                    {
+                        actions.push(Action::ZoomReset);
+                    }
+                    if ui.button("+").on_hover_text("放大 (Ctrl+=)").clicked() {
+                        actions.push(Action::ZoomIn);
+                    }
+                    if ui
+                        .button("收纳")
+                        .on_hover_text("收纳窗口 (Ctrl+Shift+M)")
+                        .clicked()
+                    {
+                        actions.push(Action::ToggleCollapse);
+                    }
+                    if ui.button("设置").clicked() {
+                        actions.push(Action::OpenSettings);
+                    }
+                    let delete_button = egui::Button::new(
+                        RichText::new("删除").color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(225, 72, 62));
+                    if ui
+                        .add(delete_button)
+                        .on_hover_text("删除便笺")
+                        .clicked()
+                    {
+                        actions.push(Action::DeleteNote);
+                    }
+                });
+                ui.add_space(4.0);
             });
-        });
+        }
+        if title_cancel {
+            self.title_editing = false;
+        }
+        if title_commit {
+            self.commit_title();
+        }
+
+        if !self.collapsed {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let file = self
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "尚未保存".to_string());
+                    ui.label(RichText::new(file).small());
+                    if self.dirty {
+                        ui.label(
+                            RichText::new("● 未保存")
+                                .small()
+                                .color(Color32::from_rgb(196, 50, 43)),
+                        );
+                    } else {
+                        ui.label(RichText::new("已保存").small().weak());
+                    }
+                    if !selection_label.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(&selection_label)
+                                .small()
+                                .color(Color32::from_rgb(60, 60, 66)),
+                        );
+                    }
+                    if let Some(message) = &self.message {
+                        ui.separator();
+                        ui.label(RichText::new(message).small());
+                    }
+                });
+            });
+        }
 
         let ink = Color32::from_rgb(32, 33, 36);
+        let matches = if self.find_open {
+            self.find_matches.clone()
+        } else {
+            Vec::new()
+        };
         egui::CentralPanel::default().show(ui, |ui| {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if !self.settings_open && self.confirm.is_none() {
+                    if !self.settings_open
+                        && self.confirm.is_none()
+                        && !self.delete_confirm
+                        && self.viewer.is_none()
+                    {
                         let seq_before = crate::clipboard::written_sequence();
                         let selection_before = self.editor.selection().cloned();
                         let input_changed = self.editor.input(ui, &mut self.doc);
@@ -1686,21 +2551,53 @@ impl DesknoteApp {
                         }
                     }
 
-                    ui.add_space(16.0);
+                    ui.add_space(if self.collapsed { 8.0 } else { 16.0 });
                     ui.horizontal(|ui| {
-                        ui.add_space(24.0);
+                        let pad = if self.collapsed { 12.0 } else { 24.0 };
+                        ui.add_space(pad);
                         ui.vertical(|ui| {
-                            let width = (ui.available_width() - 24.0).max(120.0);
+                            let width = (ui.available_width() - pad).max(if self.collapsed {
+                                80.0
+                            } else {
+                                120.0
+                            });
                             let count = self.doc.paragraph_count();
                             for index in 0..count {
-                                self.draw_paragraph(ui, index, width, ink);
-                                ui.add_space(4.0);
+                                self.draw_paragraph(ui, index, width, ink, &matches);
+                                ui.add_space(if self.collapsed { 2.0 } else { 4.0 });
                             }
                             ui.add_space(80.0);
                         });
                     });
                 });
         });
+
+        if self.find_open {
+            self.refresh_find();
+        }
+
+        if !self.collapsed
+            && !selection_label.is_empty()
+            && self.editor.has_focus(ui.ctx())
+        {
+            egui::Area::new(Id::unique(("selection-pill", self.instance_id)))
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -18.0])
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 240))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .stroke(Stroke::new(1.0, Color32::from_black_alpha(18)))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&selection_label)
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(60, 60, 66)),
+                            );
+                        });
+                });
+        }
 
         if self.changed {
             self.changed = false;
@@ -1711,6 +2608,7 @@ impl DesknoteApp {
         }
         self.show_settings(ui);
         self.show_confirm(ui);
+        self.show_delete_confirm(ui);
         if self.viewer.is_some() {
             self.show_viewer(ui);
         }
@@ -1753,11 +2651,6 @@ impl NativeApp {
         let root = DesknoteApp::new_window(ctx, initial, true);
         crate::autoadd::set_target(root.instance_id());
         let panel = crate::panel::ClipboardPanel::new();
-        ctx.show_viewport_deferred(
-            crate::panel::viewport_id(),
-            crate::panel::builder(false),
-            |ui, _| crate::panel::deferred_ui(ui),
-        );
         Self {
             windows: vec![(
                 egui::ViewportId::ROOT,
@@ -2084,11 +2977,15 @@ impl eframe::App for NativeApp {
             self.spawn_window(&ctx, None);
         }
         self.show_overview(&ctx);
-        ctx.show_viewport_deferred(
-            crate::panel::viewport_id(),
-            crate::panel::builder(self.panel.shown),
-            |ui, _| crate::panel::deferred_ui(ui),
-        );
+        // 剪贴栏只在显示时创建窗口，隐藏时让 egui 关闭它，省掉常驻的隐藏窗口。
+        if self.panel.shown {
+            let position = Some(self.panel.position());
+            ctx.show_viewport_deferred(
+                crate::panel::viewport_id(),
+                crate::panel::builder(true, position),
+                |ui, _| crate::panel::deferred_ui(ui),
+            );
+        }
         // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
         if crate::hotkeys::copy_requested() {
             let _ = crate::hotkeys::take_copy();
@@ -2107,14 +3004,18 @@ pub fn window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn text_format(marks: Marks, ink: Color32) -> TextFormat {
+fn clamp_zoom(value: f32) -> f32 {
+    (value.clamp(0.4, 3.0) * 10.0).round() / 10.0
+}
+
+fn text_format(marks: Marks, ink: Color32, size: f32, line_height: f32) -> TextFormat {
     let family = if marks.bold() {
         FontFamily::Name("bold".into())
     } else {
         FontFamily::Proportional
     };
-    let mut format = TextFormat::simple(FontId::new(TEXT_SIZE, family), ink);
-    format.line_height = Some(LINE_HEIGHT);
+    let mut format = TextFormat::simple(FontId::new(size, family), ink);
+    format.line_height = Some(line_height);
     format.italics = marks.italic();
     if marks.underline() {
         format.underline = Stroke::new(1.0, ink);

@@ -33,8 +33,8 @@ pub fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("clipboard-panel")
 }
 
-pub fn builder(visible: bool) -> ViewportBuilder {
-    ViewportBuilder::default()
+pub fn builder(visible: bool, position: Option<(i32, i32)>) -> ViewportBuilder {
+    let mut builder = ViewportBuilder::default()
         .with_title("剪贴板")
         .with_inner_size([WIDTH as f32, HEIGHT as f32])
         .with_min_inner_size([WIDTH as f32, HEIGHT as f32])
@@ -44,7 +44,11 @@ pub fn builder(visible: bool) -> ViewportBuilder {
         .with_taskbar(false)
         .with_active(false)
         .with_has_shadow(true)
-        .with_visible(visible)
+        .with_visible(visible);
+    if let Some((left, top)) = position {
+        builder = builder.with_position(pos2(left as f32, top as f32));
+    }
+    builder
 }
 
 pub fn take_actions() -> Vec<PanelAction> {
@@ -68,6 +72,10 @@ impl ClipboardPanel {
         }
     }
 
+    pub fn position(&self) -> (i32, i32) {
+        *POSITION.lock().unwrap()
+    }
+
     pub fn show(
         &mut self,
         ctx: &eframe::egui::Context,
@@ -81,16 +89,13 @@ impl ClipboardPanel {
         self.anchor_pid = anchor_pid;
         self.shown = true;
         self.mouse_down = false;
-        let id = viewport_id();
-        ctx.send_viewport_cmd_to(id, ViewportCommand::OuterPosition(pos2(left as f32, top as f32)));
-        ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
 
     pub fn hide(&mut self, ctx: &eframe::egui::Context) {
         self.shown = false;
         self.target = None;
-        ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::Visible(false));
+        // 不显示时不再调用 show_viewport_deferred，egui 会关闭这个窗口并释放资源。
         ctx.request_repaint();
     }
 

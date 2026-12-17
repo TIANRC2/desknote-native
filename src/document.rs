@@ -156,6 +156,13 @@ fn spans(
     Some(out)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    pub paragraph: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
 impl NoteDoc {
     pub fn from_html(html: &str) -> Self {
         let mut paragraphs = parse_html(html);
@@ -183,6 +190,99 @@ impl NoteDoc {
 
     pub fn paragraph_cells(&self, index: usize) -> Option<&[Cell]> {
         self.paragraphs.get(index).map(|p| p.cells.as_slice())
+    }
+
+    pub fn end_position(&self) -> Position<usize> {
+        let paragraph = self.paragraphs.len().saturating_sub(1);
+        let offset = self.paragraphs.last().map_or(0, Paragraph::len);
+        Position::new(paragraph, offset)
+    }
+
+    /// Case-insensitive text search within paragraphs, in cell offsets.
+    pub fn find_matches(&self, query: &str) -> Vec<FindMatch> {
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (paragraph, para) in self.paragraphs.iter().enumerate() {
+            let mut haystack = Vec::new();
+            let mut cells = Vec::new();
+            for (offset, cell) in para.cells.iter().enumerate() {
+                match cell {
+                    Cell::Text(c, _, _) => {
+                        for lower in c.to_lowercase() {
+                            haystack.push(lower);
+                            cells.push(offset);
+                        }
+                    }
+                    Cell::Media(_, _) => {
+                        haystack.push('\u{FFFC}');
+                        cells.push(offset);
+                    }
+                }
+            }
+            let mut i = 0;
+            while i + needle.len() <= haystack.len() {
+                if haystack[i..i + needle.len()] == needle[..] {
+                    out.push(FindMatch {
+                        paragraph,
+                        start: cells[i],
+                        end: cells[i + needle.len() - 1] + 1,
+                    });
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn selection_info(&self, selection: &Selection<usize>) -> (usize, usize, usize) {
+        if selection.is_caret() {
+            return (0, 0, 0);
+        }
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (from, to) = if anchor <= focus {
+            (selection.anchor.clone(), selection.focus.clone())
+        } else {
+            (selection.focus.clone(), selection.anchor.clone())
+        };
+        let Some(spans) = spans(self, &from, &to) else {
+            return (0, 0, 0);
+        };
+        let (mut chars, mut images, mut files) = (0, 0, 0);
+        for (paragraph, range) in spans {
+            for cell in &self.paragraphs[paragraph].cells[range] {
+                match cell {
+                    Cell::Text(c, _, _) if *c != '\n' && *c != '\u{FFFC}' => chars += 1,
+                    Cell::Media(Media::Image { .. }, _) => images += 1,
+                    Cell::Media(Media::File { .. }, _) => files += 1,
+                    _ => {}
+                }
+            }
+        }
+        (chars, images, files)
+    }
+
+    pub fn replace_image_src(&mut self, paragraph: usize, offset: usize, new_src: &str) -> bool {
+        let is_image = self
+            .paragraphs
+            .get(paragraph)
+            .and_then(|p| p.cells.get(offset))
+            .is_some_and(|cell| matches!(cell, Cell::Media(Media::Image { .. }, _)));
+        if !is_image {
+            return false;
+        }
+        self.snapshot();
+        if let Some(Cell::Media(Media::Image { src, .. }, _)) =
+            self.paragraphs[paragraph].cells.get_mut(offset)
+        {
+            *src = new_src.to_string();
+        }
+        true
     }
 
     #[allow(dead_code)]
@@ -1198,5 +1298,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.to_html(), "<p>ab</p>");
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_across_paragraphs() {
+        let doc = NoteDoc::from_html("<p>Hello <strong>world</strong></p><p>hello again</p>");
+        let matches = doc.find_matches("hello");
+        assert_eq!(
+            matches,
+            vec![
+                FindMatch { paragraph: 0, start: 0, end: 5 },
+                FindMatch { paragraph: 1, start: 0, end: 5 },
+            ]
+        );
+        assert!(doc.find_matches("").is_empty());
+        assert!(doc.find_matches("缺失").is_empty());
+    }
+
+    #[test]
+    fn selection_info_counts_text_images_and_files() {
+        let doc = NoteDoc::from_html(
+            "<p>ab<img src=\"attachment://0123456789abcdef\">c<span class=\"note-file\" data-file=\"0123456789abcdef\" data-name=\"a.log\">a.log</span></p>",
+        );
+        let selection = Selection {
+            anchor: Position::new(0, 0),
+            focus: Position::new(0, 5),
+        };
+        assert_eq!(doc.selection_info(&selection), (3, 1, 1));
+        assert_eq!(doc.selection_info(&Selection::caret(Position::new(0, 1))), (0, 0, 0));
+    }
+
+    #[test]
+    fn replace_image_src_is_undoable() {
+        let mut doc = NoteDoc::from_html("<p><img src=\"attachment://0123456789abcdef\"></p>");
+        assert!(doc.replace_image_src(0, 0, "attachment://fedcba9876543210"));
+        assert!(doc.to_html().contains("attachment://fedcba9876543210"));
+        assert!(doc.undo());
+        assert!(doc.to_html().contains("attachment://0123456789abcdef"));
     }
 }
