@@ -26,7 +26,7 @@ use windows::Win32::Networking::WinHttp::{
 
 /// 新仓库确定后再填写 latest.json 的 HTTPS 地址；未配置时更新功能保持休眠。
 const ENDPOINT: Option<&str> = None;
-const TAURI_CONFIG: &str = include_str!("../../app/src-tauri/tauri.conf.json");
+const UPDATER_CONFIG: &str = include_str!("../updater.json");
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -347,9 +347,9 @@ fn normalize_path(path: &Path) -> String {
 fn configured_pubkey() -> Result<&'static str, String> {
     static PUBKEY: LazyLock<Result<String, String>> = LazyLock::new(|| {
         let config: Value =
-            serde_json::from_str(TAURI_CONFIG).map_err(|error| format!("内置配置损坏：{error}"))?;
+            serde_json::from_str(UPDATER_CONFIG).map_err(|error| format!("内置配置损坏：{error}"))?;
         config
-            .pointer("/plugins/updater/pubkey")
+            .pointer("/pubkey")
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| "内置配置缺少更新公钥".to_string())

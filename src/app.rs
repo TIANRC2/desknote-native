@@ -5288,7 +5288,7 @@ impl eframe::App for NativeApp {
 }
 
 pub fn window_icon() -> Option<egui::IconData> {
-    let image = image::load_from_memory(include_bytes!("../../app/src-tauri/icons/icon.png"))
+    let image = image::load_from_memory(include_bytes!("../assets/icons/icon.png"))
         .ok()?
         .to_rgba8();
     Some(egui::IconData {

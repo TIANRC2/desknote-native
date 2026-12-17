@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Build native release
+        run: cargo build --release
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $bundle = "target/release/bundle"
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          $portable = Join-Path $env:TEMP "desknote-portable"
+          Remove-Item $portable -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $portable | Out-Null
+          Copy-Item target/release/desknote-native.exe (Join-Path $portable "Desknote.exe")
+          Copy-Item README.md (Join-Path $portable "README.md")
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath (Join-Path $bundle "Desknote_${version}_x64-portable.zip") -Force
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" /V2 installer.nsi'
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Desknote ${{ github.ref_name }}
+          files: |
+            target/release/bundle/Desknote_*_x64-setup.exe
+            target/release/bundle/Desknote_*_x64-portable.zip

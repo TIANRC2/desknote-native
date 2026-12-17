@@ -36,7 +36,7 @@ pub struct AppTray {
 
 impl AppTray {
     pub fn create(ctx: &eframe::egui::Context) -> Result<Self, String> {
-        let image = image::load_from_memory(include_bytes!("../../app/src-tauri/icons/32x32.png"))
+        let image = image::load_from_memory(include_bytes!("../assets/icons/32x32.png"))
             .map_err(|e| e.to_string())?
             .to_rgba8();
         let icon = tray_icon::Icon::from_rgba(

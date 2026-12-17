@@ -9,7 +9,6 @@
 ## 运行
 
 ```powershell
-cd native
 cargo run --release
 ```
 
@@ -75,12 +74,11 @@ cargo test
 ## 发布
 
 ```powershell
-cd native
 cargo build --release
 & "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe" installer.nsi
 ```
 
-产物在 `native\target\release\bundle\`：
+产物在 `target\release\bundle\`：
 - `Desknote_0.6.0_x64-setup.exe`（NSIS 安装包，默认安装到 `%LOCALAPPDATA%\Programs\Desknote`，带开始菜单快捷方式与卸载项）
 - `Desknote_0.6.0_x64-portable.zip`（便携版：`Desknote.exe` + 本说明）
 

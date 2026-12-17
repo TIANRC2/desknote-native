@@ -11,8 +11,8 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
-!define MUI_ICON "..\app\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\app\src-tauri\icons\icon.ico"
+!define MUI_ICON "assets\icons\icon.ico"
+!define MUI_UNICON "assets\icons\icon.ico"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME
