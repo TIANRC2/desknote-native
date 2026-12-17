@@ -3174,13 +3174,6 @@ impl DesknoteApp {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
-        if title_cancel {
-            self.title_editing = false;
-        }
-        if title_commit {
-            self.commit_title();
-        }
-
         let ink = ui::INK;
         let matches = if self.find_open {
             self.find_matches.clone()
@@ -3264,6 +3257,13 @@ impl DesknoteApp {
                     });
                 }
             });
+        // 便签名输入框在本帧绘制时才会产生提交/取消标记，需在绘制后处理
+        if title_cancel {
+            self.title_editing = false;
+        }
+        if title_commit {
+            self.commit_title();
+        }
         if self.ime_interrupt {
             ui.output_mut(|output| {
                 if let Some(ime) = &mut output.ime {
