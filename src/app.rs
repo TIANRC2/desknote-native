@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use egui::text::CCursor;
 use egui::text_selection::visuals::paint_text_cursor;
-use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, Position, RichEdit, Selection};
+use egui_richedit::{Clipboard, Laid, Mark, Model, OffsetMap, ParagraphJob, Position, RichEdit, Selection};
 
 use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
@@ -52,6 +52,20 @@ struct ImeState {
     cursor: usize,
     active: Option<(usize, usize)>,
     had_range: bool,
+}
+
+struct ParagraphGeom {
+    index: usize,
+    origin: Pos2,
+    galley: Arc<egui::Galley>,
+    map: OffsetMap,
+    atoms: Vec<(Rect, usize)>,
+}
+
+struct MarqueeState {
+    start: Pos2,
+    current: Pos2,
+    scroll_start: egui::Vec2,
 }
 
 #[derive(Clone, Copy)]
@@ -244,6 +258,8 @@ pub struct DesknoteApp {
     window_focused: bool,
     last_message: Option<String>,
     message_time: f64,
+    layout: Vec<ParagraphGeom>,
+    marquee: Option<MarqueeState>,
 }
 
 impl DesknoteApp {
@@ -313,6 +329,8 @@ impl DesknoteApp {
             window_focused: true,
             last_message: None,
             message_time: 0.0,
+            layout: Vec::new(),
+            marquee: None,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -448,6 +466,122 @@ impl DesknoteApp {
         self.find_matches.clear();
         self.find_index = 0;
         self.find_scroll_pending = false;
+    }
+
+    fn handle_marquee(
+        &mut self,
+        ui: &Ui,
+        response: Option<egui::Response>,
+        scroll_offset: egui::Vec2,
+        clip: Rect,
+    ) {
+        let Some(response) = response else {
+            self.marquee = None;
+            return;
+        };
+        let pointer = response
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|input| input.pointer.latest_pos()));
+        if response.drag_started() {
+            let start = ui
+                .input(|input| input.pointer.press_origin())
+                .or(pointer);
+            if let Some(start) = start {
+                let current = pointer.unwrap_or(start);
+                self.marquee = Some(MarqueeState {
+                    start,
+                    current,
+                    scroll_start: scroll_offset,
+                });
+            }
+        }
+        if response.dragged() {
+            if let (Some(marquee), Some(point)) = (self.marquee.as_mut(), pointer) {
+                marquee.current = point;
+            }
+        }
+        if response.drag_stopped() {
+            if let Some(marquee) = self.marquee.take() {
+                // Esc 中止拖动时按钮仍按着，此时不要应用选区
+                if ui.input(|input| !input.pointer.primary_down()) {
+                    let end = pointer.unwrap_or(marquee.current);
+                    let start = marquee.start - (scroll_offset - marquee.scroll_start);
+                    let rect = Rect::from_two_pos(start, end);
+                    if let Some(selection) = self.marquee_selection(rect) {
+                        self.editor.select(selection);
+                    }
+                }
+            }
+        } else if response.clicked() {
+            let point = ui
+                .input(|input| input.pointer.press_origin())
+                .or(pointer);
+            if let Some(point) = point {
+                if let Some(selection) = self.caret_selection_at(point) {
+                    self.editor.select(selection);
+                }
+            }
+        }
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        if !response.dragged() {
+            self.marquee = None;
+            return;
+        }
+        let start = marquee.start - (scroll_offset - marquee.scroll_start);
+        let rect = Rect::from_two_pos(start, marquee.current);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::unique(("page-marquee-paint", self.instance_id)),
+        ));
+        let painter = painter.with_clip_rect(clip);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(11, 99, 246, 20),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, ui::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+
+    fn marquee_selection(&self, rect: Rect) -> Option<Selection<usize>> {
+        marquee_selection(&self.layout, &self.doc, rect)
+    }
+
+    fn caret_selection_at(&self, point: Pos2) -> Option<Selection<usize>> {
+        let mut chosen: Option<(f32, &ParagraphGeom)> = None;
+        for geom in &self.layout {
+            let bounds = Rect::from_min_size(geom.origin, geom.galley.rect.size());
+            let dy = if point.y < bounds.top() {
+                bounds.top() - point.y
+            } else if point.y > bounds.bottom() {
+                point.y - bounds.bottom()
+            } else {
+                0.0
+            };
+            if dy == 0.0 {
+                chosen = Some((0.0, geom));
+                break;
+            }
+            if chosen.is_none_or(|(best, _)| dy < best) {
+                chosen = Some((dy, geom));
+            }
+        }
+        let (_, geom) = chosen?;
+        let bounds = Rect::from_min_size(geom.origin, geom.galley.rect.size());
+        let y = point.y.clamp(bounds.top(), bounds.bottom());
+        let cursor = geom
+            .galley
+            .cursor_from_pos(egui::vec2(point.x - geom.origin.x, y - geom.origin.y));
+        Some(Selection::caret(Position::new(
+            geom.index,
+            geom.map.to_model(cursor.index.0),
+        )))
     }
 
     fn start_title_edit(&mut self) {
@@ -1613,6 +1747,17 @@ impl DesknoteApp {
                     .map(|r| (r.translate(origin.to_vec2()), media, offset))
             })
             .collect();
+        let atoms: Vec<(Rect, usize)> = atom_rects
+            .iter()
+            .map(|(rect, _, offset)| (*rect, *offset))
+            .collect();
+        self.layout.push(ParagraphGeom {
+            index,
+            origin,
+            galley: galley.clone(),
+            map: map.clone(),
+            atoms,
+        });
         let laid = Laid {
             galley,
             map,
@@ -3183,9 +3328,22 @@ impl DesknoteApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ui, |ui| {
-                ScrollArea::vertical()
+                self.layout.clear();
+                let scroll_out = ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // 空白处也参与拖拽：先登记，段落控件之后登记位于其上，会优先接住内容区点击。
+                        let background = (!overlay_blocked).then(|| {
+                            let mut rect = ui.clip_rect();
+                            if self.collapsed {
+                                rect.min.y = rect.min.y.max(screen.min.y + 12.0);
+                            }
+                            ui.interact(
+                                rect,
+                                Id::unique(("page-marquee", self.instance_id)),
+                                Sense::click_and_drag(),
+                            )
+                        });
                         if !self.settings_open
                             && self.confirm.is_none()
                             && !self.delete_confirm
@@ -3243,7 +3401,11 @@ impl DesknoteApp {
                                 ui.add_space(if collapsed { 14.0 } else { 64.0 });
                             });
                         });
+                        background
                     });
+                let scroll_offset = scroll_out.state.unclamped_offset();
+                let content_clip = scroll_out.inner_rect;
+                let marquee_response = scroll_out.inner;
                 if !self.collapsed {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
                         self.show_topbar(
@@ -3256,6 +3418,7 @@ impl DesknoteApp {
                         );
                     });
                 }
+                self.handle_marquee(ui, marquee_response, scroll_offset, content_clip);
             });
         // 便签名输入框在本帧绘制时才会产生提交/取消标记，需在绘制后处理
         if title_cancel {
@@ -4078,6 +4241,80 @@ fn galley_range_rect(galley: &egui::Galley, start: usize, end: usize) -> Option<
     result
 }
 
+fn marquee_selection(
+    layout: &[ParagraphGeom],
+    doc: &NoteDoc,
+    rect: Rect,
+) -> Option<Selection<usize>> {
+    let mut lo: Option<Position<usize>> = None;
+    let mut hi: Option<Position<usize>> = None;
+    for geom in layout {
+        if doc
+            .paragraph_cells(geom.index)
+            .is_none_or(|cells| cells.is_empty())
+        {
+            continue;
+        }
+        let mut cumulative = 0usize;
+        for row in &geom.galley.rows {
+            let row_rect = row.rect().translate(geom.origin.to_vec2());
+            if row_rect.intersects(rect) {
+                let inter = row_rect.intersect(rect);
+                let left = row.char_at(inter.left() - row_rect.left()).0;
+                let right = row.char_at(inter.right() - row_rect.left()).0;
+                extend_span(
+                    &mut lo,
+                    &mut hi,
+                    Position::new(geom.index, geom.map.to_model(cumulative + left)),
+                    Position::new(geom.index, geom.map.to_model(cumulative + right)),
+                );
+            }
+            cumulative += row.glyphs.len() + usize::from(row.ends_with_newline);
+        }
+        for &(atom_rect, offset) in &geom.atoms {
+            if atom_rect.intersects(rect) {
+                extend_span(
+                    &mut lo,
+                    &mut hi,
+                    Position::new(geom.index, offset),
+                    Position::new(geom.index, offset + 1),
+                );
+            }
+        }
+    }
+    let (lo, hi) = (lo?, hi?);
+    if lo == hi {
+        return None;
+    }
+    Some(Selection {
+        anchor: lo,
+        focus: hi,
+    })
+}
+
+fn extend_span(
+    lo: &mut Option<Position<usize>>,
+    hi: &mut Option<Position<usize>>,
+    a: Position<usize>,
+    b: Position<usize>,
+) {
+    for p in [a, b] {
+        let key = (p.paragraph, p.offset);
+        if lo
+            .as_ref()
+            .is_none_or(|cur| key < (cur.paragraph, cur.offset))
+        {
+            *lo = Some(p.clone());
+        }
+        if hi
+            .as_ref()
+            .is_none_or(|cur| key > (cur.paragraph, cur.offset))
+        {
+            *hi = Some(p);
+        }
+    }
+}
+
 fn position_selected(selection: &Selection<usize>, paragraph: usize, offset: usize) -> bool {
     if selection.is_caret() {
         return false;
@@ -4255,5 +4492,55 @@ mod tests {
         push_preedit_atoms(&mut job, "shi", None, base);
         assert_eq!(job.layout_job().text, "shi");
         assert_eq!(job.layout_job().sections.len(), 1);
+    }
+
+    #[test]
+    fn marquee_selects_rows_inside_rect_only() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |_ui| {
+            let mut job = ParagraphJob::new(LayoutJob {
+                wrap: TextWrapping {
+                    max_width: 200.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            job.text(
+                "hello world",
+                text_format(Marks::default(), Color32::BLACK, 16.0, 25.0),
+            );
+            let (job, map) = job.into_parts();
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let origin = pos2(100.0, 100.0);
+            let geom = ParagraphGeom {
+                index: 0,
+                origin,
+                galley: galley.clone(),
+                map,
+                atoms: Vec::new(),
+            };
+            let doc = NoteDoc::from_html("<p>hello world</p>");
+            let row_rect = galley.rows[0].rect().translate(origin.to_vec2());
+            let hit = marquee_selection(
+                std::slice::from_ref(&geom),
+                &doc,
+                row_rect.expand(2.0),
+            )
+            .unwrap();
+            assert_eq!(hit.anchor, Position::new(0, 0));
+            assert_eq!(hit.focus, Position::new(0, 11));
+            assert!(
+                marquee_selection(
+                    std::slice::from_ref(&geom),
+                    &doc,
+                    Rect::from_min_size(
+                        origin + egui::vec2(0.0, 100.0),
+                        egui::vec2(50.0, 20.0),
+                    ),
+                )
+                .is_none()
+            );
+        });
+        output.textures_delta.clear();
     }
 }
