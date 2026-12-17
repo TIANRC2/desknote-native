@@ -3186,16 +3186,15 @@ impl DesknoteApp {
 
         // 新建窗口
         let new_rect = Rect::from_min_size(pos2(x, top), egui::vec2(h, h));
-        if interactive
-            && ui::circle_button(
-                ui,
-                Id::unique(("tb-new", self.instance_id)),
-                new_rect,
-                Icon::NewWindow,
-                ui::CircleStyle::Glass,
-                true,
-            )
-            .clicked()
+        if ui::circle_button(
+            ui,
+            Id::unique(("tb-new", self.instance_id)),
+            new_rect,
+            Icon::NewWindow,
+            ui::CircleStyle::Glass,
+            interactive,
+        )
+        .clicked()
         {
             actions.push(Action::NewWindow);
         }
@@ -3339,20 +3338,19 @@ impl DesknoteApp {
                 pos2(field_rect.max.x + 6.0, top),
                 egui::vec2(h, h),
             );
-            if interactive
-                && ui::circle_button(
-                    ui,
-                    Id::unique(("find-close", self.instance_id)),
-                    close_rect,
-                    Icon::Close,
-                    ui::CircleStyle::Red,
-                    true,
-                )
-                .clicked()
+            if ui::circle_button(
+                ui,
+                Id::unique(("find-close", self.instance_id)),
+                close_rect,
+                Icon::Close,
+                ui::CircleStyle::Red,
+                interactive,
+            )
+            .clicked()
             {
                 self.close_find();
             }
-        } else if interactive {
+        } else {
             let find_rect = Rect::from_min_size(pos2(x, top), egui::vec2(h, h));
             if ui::circle_button(
                 ui,
@@ -3360,7 +3358,7 @@ impl DesknoteApp {
                 find_rect,
                 Icon::Search,
                 ui::CircleStyle::Glass,
-                true,
+                interactive,
             )
             .clicked()
             {
@@ -3369,29 +3367,27 @@ impl DesknoteApp {
         }
 
         // Right side: delete + more
-        if interactive
-            && ui::circle_button(
-                ui,
-                Id::unique(("tb-delete", self.instance_id)),
-                delete_rect,
-                Icon::Trash,
-                ui::CircleStyle::Red,
-                true,
-            )
-            .clicked()
+        if ui::circle_button(
+            ui,
+            Id::unique(("tb-delete", self.instance_id)),
+            delete_rect,
+            Icon::Trash,
+            ui::CircleStyle::Red,
+            interactive,
+        )
+        .clicked()
         {
             actions.push(Action::DeleteNote);
         }
-        if interactive
-            && ui::circle_button(
-                ui,
-                Id::unique(("tb-more", self.instance_id)),
-                more_rect,
-                Icon::More,
-                ui::CircleStyle::Glass,
-                true,
-            )
-            .clicked()
+        if ui::circle_button(
+            ui,
+            Id::unique(("tb-more", self.instance_id)),
+            more_rect,
+            Icon::More,
+            ui::CircleStyle::Glass,
+            interactive,
+        )
+        .clicked()
         {
             self.popup = Some(PopupState {
                 pos: pos2(more_rect.max.x - 160.0, more_rect.max.y + 6.0),
