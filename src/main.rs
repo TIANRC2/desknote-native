@@ -12,6 +12,7 @@ mod overview;
 mod panel;
 mod settings;
 mod tray;
+mod ui;
 
 fn main() -> eframe::Result {
     if matches!(instance::start(), instance::StartResult::Secondary) {

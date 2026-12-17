@@ -4,9 +4,10 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Label, Layout, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
+    pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Painter, Rect,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -16,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::history;
+use crate::ui::{self, Icon};
 
 const WIDTH: i32 = 240;
 const HEIGHT: i32 = 360;
@@ -157,138 +159,250 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
     let mut action: Option<PanelAction> = None;
     let mut hide = false;
     let mut clear = false;
-
-    eframe::egui::Panel::top("panel-head").show(ui, |ui| {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let drag = ui.add(
-                Label::new(RichText::new("剪贴板").strong().size(15.0))
-                    .sense(Sense::click_and_drag()),
-            );
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(eframe::egui::Button::new(RichText::new("×").size(16.0)).frame(false))
-                    .clicked()
-                {
-                    hide = true;
-                }
-            });
-        });
-        ui.add_space(2.0);
-    });
-
-    eframe::egui::Panel::bottom("panel-foot").show(ui, |ui| {
-        ui.add_space(2.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(!items.is_empty(), eframe::egui::Button::new("清空"))
-                .clicked()
-            {
-                clear = true;
-            }
-        });
-        ui.add_space(2.0);
-    });
+    let screen = ui.ctx().content_rect();
+    let bg = Color32::from_rgb(0xf4, 0xf5, 0xf8);
 
     eframe::egui::CentralPanel::default()
-        .frame(eframe::egui::Frame::new().fill(Color32::from_rgb(247, 248, 251)))
+        .frame(eframe::egui::Frame::new().fill(bg))
         .show(ui, |ui| {
             if items.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(
-                        RichText::new("还没有内容")
-                            .strong()
-                            .color(Color32::from_rgb(32, 33, 36)),
-                    );
-                    ui.add_space(8.0);
-                    let copy = crate::hotkeys::copy_hotkey();
-                    ui.label(
-                        RichText::new(format!(
-                            "在便笺里选中文字、图片或文件，按 {copy} 复制"
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                });
+                let painter = ui.painter().clone();
+                let cx = screen.center().x;
+                let mut y = screen.center().y - 70.0;
+                let icon_rect = Rect::from_center_size(pos2(cx, y + 24.0), vec2(48.0, 48.0));
+                painter.rect_filled(
+                    icon_rect,
+                    CornerRadius::same(14),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                );
+                painter.rect_stroke(
+                    icon_rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                    StrokeKind::Inside,
+                );
+                ui::paint_icon(
+                    &painter,
+                    icon_rect.center(),
+                    22.0,
+                    Icon::Note,
+                    ui::INK3,
+                    1.2,
+                );
+                y += 48.0 + 10.0;
+                painter.text(
+                    pos2(cx, y + 7.0),
+                    Align2::CENTER_CENTER,
+                    "还没有内容",
+                    FontId::proportional(13.0),
+                    ui::INK2,
+                );
+                y += 14.0 + 10.0;
+                let line1 = "在便笺里选中文字、图片或文件，按";
+                let line_h = 11.5 * 1.7;
+                painter.text(
+                    pos2(cx, y + line_h / 2.0),
+                    Align2::CENTER_CENTER,
+                    line1,
+                    FontId::proportional(11.5),
+                    ui::INK3,
+                );
+                y += line_h + 2.0;
+                let copy = crate::hotkeys::copy_hotkey();
+                let parts: Vec<&str> = copy.split('+').collect();
+                let widths: Vec<f32> = parts.iter().map(|p| ui::keycap_width(ui, p)).collect();
+                let caps_w: f32 =
+                    widths.iter().sum::<f32>() + 3.0 * parts.len().saturating_sub(1) as f32;
+                let tail = " 复制";
+                let tail_w = ui::text_width(ui, tail, FontId::proportional(11.5));
+                let mut x = cx - (caps_w + tail_w) / 2.0;
+                for (part, w) in parts.iter().zip(widths) {
+                    let cap = Rect::from_min_size(pos2(x, y + (line_h - 18.0) / 2.0), vec2(w, 18.0));
+                    ui::keycap(&painter, cap, part);
+                    x += w + 3.0;
+                }
+                painter.text(
+                    pos2(x, y + line_h / 2.0),
+                    Align2::LEFT_CENTER,
+                    tail,
+                    FontId::proportional(11.5),
+                    ui::INK3,
+                );
                 return;
             }
             ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(eframe::egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
-                    for (index, entry) in items.iter().enumerate() {
-                        let (rect, response) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 50.0),
-                            Sense::click(),
-                        );
-                        let hovered = response.hovered();
-                        let painter = ui.painter().clone();
-                        painter.rect_filled(
-                            rect,
-                            CornerRadius::same(8),
-                            if hovered {
-                                Color32::from_rgb(235, 240, 250)
-                            } else {
-                                Color32::from_rgb(255, 255, 255)
-                            },
-                        );
-                        painter.rect_stroke(
-                            rect,
-                            CornerRadius::same(8),
-                            Stroke::new(
-                                1.0,
-                                if hovered {
-                                    Color32::from_rgb(11, 99, 246)
+                    let full_w = ui.available_width();
+                    ui.add_space(46.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            let item_w = (full_w - 28.0).max(80.0);
+                            ui.set_width(item_w);
+                            let text_font = FontId::proportional(12.5);
+                            let meta_font = FontId::proportional(10.5);
+                            for (index, entry) in items.iter().enumerate() {
+                                let preview = if entry.preview.trim().is_empty() {
+                                    "图片".to_string()
                                 } else {
-                                    Color32::from_rgb(230, 232, 236)
-                                },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        let preview = if entry.preview.trim().is_empty() {
-                            "图片".to_string()
-                        } else {
-                            entry.preview.replace('\n', " ")
-                        };
-                        let text_rect = eframe::egui::Rect::from_min_size(
-                            rect.min + vec2(9.0, 6.0),
-                            vec2(rect.width() - 18.0, 20.0),
-                        );
-                        let galley = fit_text(
-                            &painter,
-                            &preview,
-                            text_rect.width(),
-                            FontId::proportional(13.0),
-                            Color32::from_rgb(32, 33, 36),
-                        );
-                        painter.with_clip_rect(text_rect).galley(
-                            text_rect.min,
-                            galley,
-                            Color32::from_rgb(32, 33, 36),
-                        );
-                        let mut meta = ago(entry.at);
-                        if !entry.images.is_empty() {
-                            meta.push_str(&format!(" · {} 张图片", entry.images.len()));
-                        }
-                        if !entry.files.is_empty() {
-                            meta.push_str(&format!(" · {} 个文件", entry.files.len()));
-                        }
-                        painter.text(
-                            pos2(rect.min.x + 9.0, rect.max.y - 7.0),
-                            Align2::LEFT_BOTTOM,
-                            meta,
-                            FontId::proportional(11.0),
-                            Color32::from_rgb(130, 132, 138),
-                        );
-                        if response.clicked() {
-                            action = Some(PanelAction::Paste(index));
-                        }
-                    }
+                                    entry.preview.replace('\n', " ")
+                                };
+                                let probe = ui.painter().clone();
+                                let text = layout_clamped(
+                                    &probe,
+                                    &preview,
+                                    item_w - 18.0,
+                                    text_font.clone(),
+                                    ui::INK,
+                                    12.5 * 1.45,
+                                    2,
+                                );
+                                let meta = ago(entry.at);
+                                let meta_h = 13.0;
+                                let height = 9.0 + text.size().y + 2.0 + meta_h + 9.0;
+                                let (rect, response) =
+                                    ui.allocate_exact_size(vec2(item_w, height), Sense::click());
+                                let painter = ui.painter().clone();
+                                let hovered = response.hovered();
+                                ui::shadow(
+                                    &painter,
+                                    rect,
+                                    11.0,
+                                    [0, 1],
+                                    2,
+                                    0,
+                                    Color32::from_black_alpha(10),
+                                );
+                                painter.rect_filled(
+                                    rect,
+                                    CornerRadius::same(11),
+                                    if hovered {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+                                    },
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(11),
+                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                                    StrokeKind::Inside,
+                                );
+                                let text_h = text.size().y;
+                                painter.galley(rect.min + vec2(9.0, 9.0), text, ui::INK);
+                                painter.text(
+                                    pos2(rect.min.x + 9.0, rect.min.y + 9.0 + text_h + 2.0),
+                                    Align2::LEFT_TOP,
+                                    meta,
+                                    meta_font.clone(),
+                                    ui::INK3,
+                                );
+                                if response.hovered() {
+                                    ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+                                }
+                                if response.clicked() {
+                                    action = Some(PanelAction::Paste(index));
+                                }
+                            }
+                            ui.add_space(40.0);
+                        });
+                    });
                 });
         });
+
+    // Floating header: grip + title on the left, round close button on the right.
+    let painter = ui.painter().clone();
+    let header_center_y = screen.min.y + 26.0;
+    let grip_rect = Rect::from_min_size(pos2(screen.min.x + 12.0, header_center_y - 9.0), vec2(18.0, 18.0));
+    let titlebar_rect = Rect::from_min_max(
+        pos2(screen.min.x + 10.0, screen.min.y + 12.0),
+        pos2(screen.min.x + 110.0, screen.min.y + 40.0),
+    );
+    let drag = ui.interact(
+        titlebar_rect,
+        Id::unique("panel-drag"),
+        Sense::click_and_drag(),
+    );
+    if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if drag.hovered() {
+        ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grab);
+    }
+    let grip_color = if drag.hovered() { ui::INK2 } else { ui::INK3 };
+    for (col, row) in [(0.0, 0.0), (4.0, 0.0), (0.0, 5.0), (4.0, 5.0), (0.0, 10.0), (4.0, 10.0)] {
+        painter.circle_filled(
+            pos2(grip_rect.min.x + 5.0 + col, grip_rect.min.y + 4.0 + row),
+            1.2,
+            grip_color,
+        );
+    }
+    painter.text(
+        pos2(screen.min.x + 34.0, header_center_y),
+        Align2::LEFT_CENTER,
+        "剪贴板",
+        FontId::new(14.0, FontFamily::Name("bold".into())),
+        ui::INK,
+    );
+    let close_rect = Rect::from_min_size(
+        pos2(screen.max.x - 16.0 - 28.0, screen.min.y + 12.0),
+        vec2(28.0, 28.0),
+    );
+    if ui::circle_button(
+        ui,
+        Id::unique("panel-close"),
+        close_rect,
+        Icon::Close,
+        ui::CircleStyle::Glass,
+        true,
+    )
+    .clicked()
+    {
+        hide = true;
+    }
+
+    // Floating clear button at bottom-right.
+    let label = "清空";
+    let w = ui::text_width(ui, label, FontId::proportional(13.0)) + 26.0;
+    let clear_rect = Rect::from_min_size(
+        pos2(screen.max.x - 16.0 - w, screen.max.y - 12.0 - 28.0),
+        vec2(w, 28.0),
+    );
+    let enabled = !items.is_empty();
+    let clear_response = ui.interact(
+        clear_rect,
+        Id::unique("panel-clear"),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = enabled && clear_response.hovered();
+    let fill = if !enabled {
+        Color32::from_rgba_unmultiplied(255, 59, 48, 90)
+    } else if hovered {
+        Color32::from_rgb(255, 86, 90)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 59, 48, 235)
+    };
+    if enabled {
+        ui::card_shadow(&painter, clear_rect, 14.0);
+    }
+    painter.rect_filled(clear_rect, CornerRadius::same(14), fill);
+    painter.text(
+        clear_rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        Color32::WHITE,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+    }
+    if enabled && clear_response.clicked() {
+        clear = true;
+    }
 
     if clear {
         history::clear();
@@ -299,22 +413,44 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
     action
 }
 
-fn fit_text(
-    painter: &eframe::egui::Painter,
+fn layout_clamped(
+    painter: &Painter,
     text: &str,
-    max_width: f32,
+    width: f32,
     font: FontId,
     color: Color32,
+    line_height: f32,
+    max_rows: usize,
 ) -> std::sync::Arc<eframe::egui::Galley> {
-    let mut shown = text.to_string();
-    loop {
-        let galley = painter.layout_no_wrap(shown.clone(), font.clone(), color);
-        if galley.size().x <= max_width || shown.chars().count() <= 1 {
-            return galley;
-        }
-        let count = shown.trim_end_matches('…').chars().count().saturating_sub(1);
-        shown = format!("{}…", text.chars().take(count).collect::<String>());
+    let layout = |value: &str| {
+        let mut job = LayoutJob::default();
+        job.wrap = TextWrapping {
+            max_width: width,
+            ..Default::default()
+        };
+        let mut format = TextFormat::simple(font.clone(), color);
+        format.line_height = Some(line_height);
+        job.append(value, 0.0, format);
+        painter.layout_job(job)
+    };
+    let full = layout(text);
+    if full.rows.len() <= max_rows {
+        return full;
     }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        if layout(&candidate).rows.len() <= max_rows {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let clipped: String = chars[..lo].iter().collect::<String>() + "…";
+    layout(&clipped)
 }
 
 fn ago(at: u64) -> String {

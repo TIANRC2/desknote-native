@@ -13,27 +13,37 @@ use eframe::egui::{
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
-use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, Position, RichEdit, Selection};
+use egui_richedit::{Clipboard, Laid, Model, ParagraphJob, Position, RichEdit, Selection};
 
 use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
-    media_from_color_image, media_from_path, open_path, reveal_path, AttachmentStore,
+    media_from_color_image, media_from_path, open_path, AttachmentStore,
 };
 use crate::document::{Cell, FindMatch, Marks, Media, NoteDoc};
 use crate::overview::{Overview, OverviewAction};
 use crate::settings;
+use crate::ui::{self, Icon, PillStyle};
 
 const UNTITLED: &str = "无标题便笺";
 const TEXT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 25.0;
 const IMAGE_BOX_W: f32 = 200.0;
 const IMAGE_BOX_H: f32 = 128.0;
-const FILE_BOX_H: f32 = 46.0;
-// Invisible unbreakable "MM" / "MMMMMMM" atoms reserve the media box in the text flow.
-const IMAGE_ATOM: &str = "MM";
-const IMAGE_ATOM_FONT: f32 = 105.0;
-const FILE_ATOM: &str = "MMMMMMM";
-const FILE_ATOM_FONT: f32 = 28.0;
+const FILE_FONT: f32 = 12.5;
+const FILE_CHIP_H: f32 = 25.0;
+
+#[derive(Clone)]
+enum PopupKind {
+    TopMore,
+    EditorMenu,
+    FileMenu(Media),
+}
+
+struct PopupState {
+    pos: Pos2,
+    kind: PopupKind,
+    opened: f64,
+}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -44,7 +54,6 @@ enum Action {
     Save,
     Undo,
     Redo,
-    Toggle(Mark),
     DeleteNote,
     ToggleCollapse,
     ZoomIn,
@@ -168,13 +177,6 @@ impl ViewerState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum MediaMenuAction {
-    Open,
-    Reveal,
-    CopyPath,
-}
-
 pub struct DesknoteApp {
     doc: NoteDoc,
     editor: RichEdit<usize>,
@@ -225,6 +227,9 @@ pub struct DesknoteApp {
     title_editing: bool,
     title_draft: String,
     title_focus_pending: bool,
+    popup: Option<PopupState>,
+    last_message: Option<String>,
+    message_time: f64,
 }
 
 impl DesknoteApp {
@@ -286,6 +291,9 @@ impl DesknoteApp {
             title_editing: false,
             title_draft: String::new(),
             title_focus_pending: false,
+            popup: None,
+            last_message: None,
+            message_time: 0.0,
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -760,16 +768,6 @@ impl DesknoteApp {
         }
     }
 
-    fn reveal_media(&mut self, media: &Media) {
-        match self.media_path(media) {
-            Some(path) => {
-                if let Err(error) = reveal_path(&path) {
-                    self.message = Some(error);
-                }
-            }
-            None => self.message = Some("找不到附件文件".to_string()),
-        }
-    }
 
     fn collect_image_sources(&self) -> Vec<(String, String, usize, usize)> {
         let mut out = Vec::new();
@@ -863,8 +861,6 @@ impl DesknoteApp {
             }
         }
 
-        let mut prev_clicked = false;
-        let mut next_clicked = false;
         let mut save_annotation = false;
         egui::Area::new(Id::unique(("image-viewer", self.instance_id)))
             .order(egui::Order::Foreground)
@@ -873,7 +869,7 @@ impl DesknoteApp {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
                 let painter = ui.painter().clone();
-                painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(238));
+                painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(184));
                 let response = ui.interact(
                     screen,
                     Id::unique(("viewer-canvas", self.instance_id)),
@@ -901,11 +897,7 @@ impl DesknoteApp {
                         });
                     }
                 }
-                let content_area = Rect::from_min_max(
-                    screen.min + egui::vec2(0.0, 44.0),
-                    screen.max
-                        - egui::vec2(0.0, if viewer.editing { 96.0 } else { 28.0 }),
-                );
+                let content_area = screen.shrink(32.0);
                 let image_rect = viewer.texture.as_ref().and_then(|texture| {
                     let [tw, th] = texture.size();
                     if tw == 0 || th == 0 {
@@ -982,47 +974,23 @@ impl DesknoteApp {
                         }
                     }
                 }
-                painter.text(
-                    Pos2::new(screen.center().x, screen.min.y + 16.0),
-                    Align2::CENTER_TOP,
-                    format!(
-                        "{} / {}   {:.0}%",
-                        viewer.index + 1,
-                        viewer.sources.len(),
-                        viewer.zoom * 100.0
-                    ),
-                    FontId::proportional(14.0),
-                    Color32::WHITE,
-                );
-                painter.text(
-                    Pos2::new(screen.center().x, screen.max.y - 12.0),
-                    Align2::CENTER_BOTTOM,
-                    if viewer.editing {
-                        "拖动标注 · 滚轮缩放 · Esc 取消"
-                    } else {
-                        "滚轮缩放 · 拖动平移 · ← / → 切换 · Esc 关闭"
-                    },
-                    FontId::proportional(13.0),
-                    Color32::from_white_alpha(190),
-                );
-                let button_fill = Color32::from_black_alpha(110);
-                let toolbar_fill = Color32::from_rgb(38, 38, 44);
-                let top = screen.min.y + 10.0;
-                let edit_label = if viewer.editing { "完成标注" } else { "编辑" };
-                if ui
-                    .put(
-                        Rect::from_min_size(
-                            Pos2::new(screen.min.x + 16.0, top),
-                            egui::vec2(84.0, 28.0),
-                        ),
-                        egui::Button::new(RichText::new(edit_label).color(Color32::WHITE))
-                            .fill(if viewer.editing {
-                                Color32::from_rgb(11, 99, 246)
-                            } else {
-                                button_fill
-                            }),
-                    )
-                    .clicked()
+                let top = screen.min.y + 14.0;
+                let edit_icon = if viewer.editing { Icon::Check } else { Icon::Pencil };
+                let edit_style = if viewer.editing {
+                    ui::CircleStyle::Blue
+                } else {
+                    ui::CircleStyle::Glass
+                };
+                let edit_rect = Rect::from_min_size(pos2(screen.min.x + 16.0, top), egui::vec2(36.0, 36.0));
+                if ui::circle_button(
+                    ui,
+                    Id::unique(("viewer-edit", self.instance_id)),
+                    edit_rect,
+                    edit_icon,
+                    edit_style,
+                    true,
+                )
+                .clicked()
                 {
                     if viewer.editing {
                         if viewer.annotations.is_empty() {
@@ -1035,45 +1003,19 @@ impl DesknoteApp {
                         viewer.draft = None;
                     }
                 }
-                if !viewer.editing {
-                    if ui
-                        .put(
-                            Rect::from_min_size(
-                                Pos2::new(screen.min.x + 220.0, top),
-                                egui::vec2(64.0, 28.0),
-                            ),
-                            egui::Button::new(RichText::new("上一张").color(Color32::WHITE))
-                                .fill(button_fill),
-                        )
-                        .clicked()
-                    {
-                        prev_clicked = true;
-                    }
-                    if ui
-                        .put(
-                            Rect::from_min_size(
-                                Pos2::new(screen.min.x + 290.0, top),
-                                egui::vec2(64.0, 28.0),
-                            ),
-                            egui::Button::new(RichText::new("下一张").color(Color32::WHITE))
-                                .fill(button_fill),
-                        )
-                        .clicked()
-                    {
-                        next_clicked = true;
-                    }
-                }
-                let close_label = if viewer.editing { "取消" } else { "关闭" };
-                if ui
-                    .put(
-                        Rect::from_min_size(
-                            Pos2::new(screen.max.x - 76.0, top),
-                            egui::vec2(64.0, 28.0),
-                        ),
-                        egui::Button::new(RichText::new(close_label).color(Color32::WHITE))
-                            .fill(button_fill),
-                    )
-                    .clicked()
+                let close_rect = Rect::from_min_size(
+                    pos2(screen.max.x - 16.0 - 36.0, top),
+                    egui::vec2(36.0, 36.0),
+                );
+                if ui::circle_button(
+                    ui,
+                    Id::unique(("viewer-close", self.instance_id)),
+                    close_rect,
+                    Icon::Close,
+                    ui::CircleStyle::Red,
+                    true,
+                )
+                .clicked()
                 {
                     if viewer.editing {
                         viewer.cancel_edit();
@@ -1082,20 +1024,23 @@ impl DesknoteApp {
                     }
                 }
                 if viewer.editing {
-                    let y = screen.max.y - 68.0;
-                    let mut x = screen.center().x - 316.0;
-                    let tools = [
-                        ("画笔", Tool::Pen),
-                        ("荧光", Tool::Highlighter),
-                        ("矩形", Tool::Rect),
-                        ("椭圆", Tool::Ellipse),
-                        ("箭头", Tool::Arrow),
-                    ];
-                    for (label, tool) in tools {
+                    let bar_bottom = screen.max.y - 20.0;
+                    let bar_h = 84.0;
+                    let shape_w = 24.0 + 3.0 * 44.0 + 2.0 * 2.0;
+                    let brush_w = 120.0 + 6.0 + 126.0 + 6.0 + 164.0;
+                    let total_w = brush_w + 10.0 + shape_w;
+                    let start_x = screen.center().x - total_w / 2.0;
+                    let toolbar_fill = Color32::from_rgb(38, 38, 44);
+                    let btn_y = bar_bottom - bar_h / 2.0 - 14.0;
+
+                    // Brush controls: keep the existing native implementation, laid out
+                    // left of the shape bar as in the WebView design.
+                    let mut x = start_x;
+                    for (label, tool) in [("画笔", Tool::Pen), ("荧光", Tool::Highlighter)] {
                         let active = viewer.tool == tool;
                         if ui
                             .put(
-                                Rect::from_min_size(pos2(x, y), egui::vec2(58.0, 28.0)),
+                                Rect::from_min_size(pos2(x, btn_y), egui::vec2(58.0, 28.0)),
                                 egui::Button::new(label).fill(if active {
                                     Color32::from_rgb(11, 99, 246)
                                 } else {
@@ -1108,7 +1053,7 @@ impl DesknoteApp {
                         }
                         x += 62.0;
                     }
-                    x += 6.0;
+                    x += 4.0;
                     let colors = [
                         Color32::from_rgb(17, 17, 17),
                         Color32::from_rgb(255, 59, 48),
@@ -1120,7 +1065,7 @@ impl DesknoteApp {
                         let active = viewer.color == color;
                         if ui
                             .put(
-                                Rect::from_min_size(pos2(x, y + 3.0), egui::vec2(22.0, 22.0)),
+                                Rect::from_min_size(pos2(x, btn_y + 3.0), egui::vec2(22.0, 22.0)),
                                 egui::Button::new("").fill(color).stroke(Stroke::new(
                                     if active { 2.0 } else { 1.0 },
                                     if active {
@@ -1136,13 +1081,13 @@ impl DesknoteApp {
                         }
                         x += 26.0;
                     }
-                    x += 8.0;
+                    x += 4.0;
                     let can_undo = !viewer.history.is_empty();
                     let can_redo = !viewer.future.is_empty();
                     let can_clear = !viewer.annotations.is_empty();
                     if ui
                         .put(
-                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
                             egui::Button::new(RichText::new("撤销").color(if can_undo {
                                 Color32::WHITE
                             } else {
@@ -1161,7 +1106,7 @@ impl DesknoteApp {
                     x += 56.0;
                     if ui
                         .put(
-                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
                             egui::Button::new(RichText::new("重做").color(if can_redo {
                                 Color32::WHITE
                             } else {
@@ -1180,7 +1125,7 @@ impl DesknoteApp {
                     x += 56.0;
                     if ui
                         .put(
-                            Rect::from_min_size(pos2(x, y), egui::vec2(52.0, 28.0)),
+                            Rect::from_min_size(pos2(x, btn_y), egui::vec2(52.0, 28.0)),
                             egui::Button::new(RichText::new("清空").color(if can_clear {
                                 Color32::WHITE
                             } else {
@@ -1194,16 +1139,68 @@ impl DesknoteApp {
                         viewer.push_history();
                         viewer.annotations.clear();
                     }
+
+                    // Shape tools bar: white pill with round icon buttons.
+                    let shape_rect = Rect::from_min_size(
+                        pos2(start_x + brush_w + 10.0, bar_bottom - bar_h),
+                        egui::vec2(shape_w, bar_h),
+                    );
+                    ui::shadow(
+                        &painter,
+                        shape_rect,
+                        42.0,
+                        [0, 9],
+                        20,
+                        0,
+                        Color32::from_black_alpha(36),
+                    );
+                    painter.rect_filled(shape_rect, ui::radius(42.0), Color32::from_rgb(0xfb, 0xfa, 0xf8));
+                    painter.rect_stroke(
+                        shape_rect,
+                        ui::radius(42.0),
+                        Stroke::new(1.0, Color32::from_black_alpha(16)),
+                        StrokeKind::Inside,
+                    );
+                    let shapes = [
+                        (Icon::Rect, Tool::Rect),
+                        (Icon::Ellipse, Tool::Ellipse),
+                        (Icon::Arrow, Tool::Arrow),
+                    ];
+                    let mut sx = shape_rect.min.x + 12.0;
+                    for (icon, tool) in shapes {
+                        let btn = Rect::from_min_size(
+                            pos2(sx, shape_rect.center().y - 22.0),
+                            egui::vec2(44.0, 44.0),
+                        );
+                        let active = viewer.tool == tool;
+                        let response = ui.interact(
+                            btn,
+                            Id::unique(("viewer-shape", self.instance_id, sx.to_bits())),
+                            Sense::click(),
+                        );
+                        if active {
+                            painter.circle_filled(btn.center(), 22.0, Color32::from_rgb(17, 17, 17));
+                        } else if response.hovered() {
+                            painter.circle_filled(btn.center(), 22.0, Color32::from_black_alpha(13));
+                        }
+                        ui::paint_icon(
+                            &painter,
+                            btn.center(),
+                            24.0,
+                            icon,
+                            if active { Color32::WHITE } else { Color32::from_rgb(111, 111, 116) },
+                            1.5,
+                        );
+                        if response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            viewer.tool = tool;
+                        }
+                        sx += 46.0;
+                    }
                 }
             });
-        if prev_clicked && viewer.index > 0 {
-            viewer.index -= 1;
-            viewer.reset();
-        }
-        if next_clicked && viewer.index + 1 < viewer.sources.len() {
-            viewer.index += 1;
-            viewer.reset();
-        }
         if save_annotation {
             let (paragraph, offset) = viewer.origin();
             let old_src = viewer.sources[viewer.index].0.clone();
@@ -1272,17 +1269,26 @@ impl DesknoteApp {
             match &cells[i] {
                 Cell::Media(media, _) => {
                     media_cells.push((i, media.clone()));
+                    let atom_font = 16.0 * scale;
                     match media {
-                        Media::Image { .. } => job.atom(
-                            IMAGE_ATOM,
-                            1,
-                            atom_format(IMAGE_ATOM_FONT * scale, IMAGE_BOX_H * scale),
-                        ),
-                        Media::File { .. } => job.atom(
-                            FILE_ATOM,
-                            1,
-                            atom_format(FILE_ATOM_FONT * scale, FILE_BOX_H * scale),
-                        ),
+                        Media::Image { .. } => {
+                            let width = (IMAGE_BOX_W + 8.0) * scale;
+                            let height = (IMAGE_BOX_H + 8.0) * scale;
+                            let count = atom_units(ui, width, atom_font);
+                            job.atom(&"M".repeat(count), 1, atom_format(atom_font, height));
+                        }
+                        Media::File { name, .. } => {
+                            let text_w = ui::text_width(
+                                ui,
+                                name,
+                                FontId::new(FILE_FONT * scale, FontFamily::Proportional),
+                            );
+                            let chip_w = (18.0 + 13.0 + 6.0) * scale + text_w.min(280.0 * scale);
+                            let width = chip_w + 6.0 * scale;
+                            let height = (FILE_CHIP_H + 4.0) * scale;
+                            let count = atom_units(ui, width, atom_font);
+                            job.atom(&"M".repeat(count), 1, atom_format(atom_font, height));
+                        }
                     }
                     i += 1;
                 }
@@ -1351,32 +1357,18 @@ impl DesknoteApp {
             origin,
         };
         self.editor.paragraph(ui, &response, &index, laid);
-        let mut menu_action: Option<Action> = None;
-        let has_selection = self
-            .editor
-            .selection()
-            .is_some_and(|selection| !selection.is_caret());
-        response.context_menu(|ui| {
-            if ui
-                .add_enabled(has_selection, egui::Button::new("剪切    Ctrl+X"))
-                .clicked()
-            {
-                menu_action = Some(Action::Cut);
-                ui.close();
+        let media_hit_rects: Vec<Rect> = atom_rects.iter().map(|(rect, _, _)| *rect).collect();
+        if response.secondary_clicked() && self.popup.is_none() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if !media_hit_rects.iter().any(|rect| rect.contains(pos)) {
+                    self.popup = Some(PopupState {
+                        pos,
+                        kind: PopupKind::EditorMenu,
+                        opened: ui.input(|input| input.time),
+                    });
+                }
             }
-            if ui
-                .add_enabled(has_selection, egui::Button::new("复制    Ctrl+C"))
-                .clicked()
-            {
-                menu_action = Some(Action::Copy);
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("全选    Ctrl+A").clicked() {
-                menu_action = Some(Action::SelectAll);
-                ui.close();
-            }
-        });
+        }
         let selection = self.editor.selection().cloned();
         for (atom_rect, media, offset) in atom_rects {
             self.paint_media(ui, atom_rect, &media, index, offset, selection.as_ref());
@@ -1393,40 +1385,19 @@ impl DesknoteApp {
                     Media::File { .. } => self.open_media_file(&media),
                 }
             }
-            let mut menu_action: Option<MediaMenuAction> = None;
-            media_response.context_menu(|ui| {
-                if ui.button("打开").clicked() {
-                    menu_action = Some(MediaMenuAction::Open);
-                    ui.close();
-                }
-                if ui.button("在资源管理器中显示").clicked() {
-                    menu_action = Some(MediaMenuAction::Reveal);
-                    ui.close();
-                }
-                if matches!(media, Media::File { .. }) && ui.button("复制路径").clicked() {
-                    menu_action = Some(MediaMenuAction::CopyPath);
-                    ui.close();
-                }
-            });
-            if let Some(action) = menu_action {
-                match action {
-                    MediaMenuAction::Open => match &media {
-                        Media::Image { src, .. } => self.open_viewer_for(src, index, offset),
-                        Media::File { .. } => self.open_media_file(&media),
-                    },
-                    MediaMenuAction::Reveal => self.reveal_media(&media),
-                    MediaMenuAction::CopyPath => match self.media_path(&media) {
-                        Some(path) => {
-                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                            self.message = Some("已复制路径".to_string());
-                        }
-                        None => self.message = Some("找不到附件文件".to_string()),
-                    },
+            if media_response.secondary_clicked() && self.popup.is_none() {
+                if let Some(pos) = media_response.interact_pointer_pos() {
+                    let kind = match &media {
+                        Media::File { .. } => PopupKind::FileMenu(media.clone()),
+                        Media::Image { .. } => PopupKind::EditorMenu,
+                    };
+                    self.popup = Some(PopupState {
+                        pos,
+                        kind,
+                        opened: ui.input(|input| input.time),
+                    });
                 }
             }
-        }
-        if let Some(action) = menu_action {
-            self.run_action(ui, action);
         }
     }
 
@@ -1444,24 +1415,29 @@ impl DesknoteApp {
         }
         let ctx = ui.ctx().clone();
         let painter = ui.painter();
+        let scale = if self.collapsed {
+            self.zoom * 0.7
+        } else {
+            self.zoom
+        };
         let selected = selection.is_some_and(|sel| position_selected(sel, paragraph, offset));
         match media {
             Media::Image { src, alt } => {
+                let box_rect = rect.shrink2(egui::vec2(4.0 * scale, 4.0 * scale));
                 let background = Color32::from_rgb(244, 244, 246);
-                painter.rect_filled(rect, CornerRadius::same(6), background);
+                painter.rect_filled(box_rect, CornerRadius::same(6), background);
                 painter.rect_stroke(
-                    rect,
+                    box_rect,
                     CornerRadius::same(6),
                     Stroke::new(1.0, Color32::from_black_alpha(18)),
                     StrokeKind::Inside,
                 );
-                let inner = rect.shrink(3.0);
                 if let Some(texture) = self.image_texture(&ctx, src) {
                     let [tw, th] = texture.size();
                     if tw > 0 && th > 0 {
-                        let scale = (inner.width() / tw as f32).min(inner.height() / th as f32);
-                        let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
-                        let image_rect = Rect::from_center_size(inner.center(), size);
+                        let fit = (box_rect.width() / tw as f32).min(box_rect.height() / th as f32);
+                        let size = egui::vec2(tw as f32 * fit, th as f32 * fit);
+                        let image_rect = Rect::from_center_size(box_rect.center(), size);
                         painter.image(
                             texture.id(),
                             image_rect,
@@ -1476,7 +1452,7 @@ impl DesknoteApp {
                         alt.as_str()
                     };
                     painter.text(
-                        rect.center(),
+                        box_rect.center(),
                         Align2::CENTER_CENTER,
                         label,
                         FontId::proportional(13.0),
@@ -1485,65 +1461,73 @@ impl DesknoteApp {
                 }
                 if selected {
                     painter.rect_stroke(
-                        rect.expand(1.0),
-                        CornerRadius::same(7),
-                        Stroke::new(2.0, Color32::from_rgb(11, 99, 246)),
+                        box_rect.expand(5.0 * scale),
+                        CornerRadius::same(10),
+                        Stroke::new(3.0 * scale, ui::alpha(ui::ACCENT, 33)),
+                        StrokeKind::Middle,
+                    );
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(2.0, ui::ACCENT),
                         StrokeKind::Outside,
+                    );
+                    painter.rect_filled(
+                        box_rect,
+                        CornerRadius::same(6),
+                        ui::alpha(ui::ACCENT, 30),
                     );
                 }
             }
-            Media::File { name, size, .. } => {
-                let card = rect.shrink(2.0);
-                painter.rect_filled(card, CornerRadius::same(6), Color32::from_rgb(245, 246, 248));
+            Media::File { name, .. } => {
+                let chip = Rect::from_min_size(
+                    pos2(rect.min.x + 3.0 * scale, rect.center().y - FILE_CHIP_H * scale / 2.0),
+                    egui::vec2(
+                        (rect.width() - 6.0 * scale).max(10.0),
+                        FILE_CHIP_H * scale,
+                    ),
+                );
+                painter.rect_filled(chip, CornerRadius::same(6), Color32::from_rgb(241, 242, 245));
                 painter.rect_stroke(
-                    card,
+                    chip,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, Color32::from_rgb(224, 226, 232)),
+                    Stroke::new(1.0, Color32::from_black_alpha(18)),
                     StrokeKind::Inside,
                 );
-                let badge_width = 34.0_f32.min((card.width() * 0.28).max(20.0));
-                let badge = Rect::from_min_size(
-                    card.min + egui::vec2(4.0, 4.0),
-                    egui::vec2(badge_width, (card.height() - 8.0).max(12.0)),
+                let icon_center = pos2(chip.min.x + 15.5 * scale, chip.center().y);
+                ui::paint_icon(
+                    painter,
+                    icon_center,
+                    13.0 * scale,
+                    Icon::File,
+                    ui::alpha(ui::INK, 115),
+                    1.3,
                 );
-                painter.rect_filled(
-                    badge,
-                    CornerRadius::same(4),
-                    Color32::from_rgb(11, 99, 246),
-                );
-                let ext = name
-                    .rsplit_once('.')
-                    .map(|(_, ext)| ext.to_ascii_uppercase())
-                    .unwrap_or_else(|| "FILE".to_string());
-                let ext: String = ext.chars().take(4).collect();
-                painter.text(
-                    badge.center(),
-                    Align2::CENTER_CENTER,
-                    ext,
-                    FontId::proportional(10.0),
-                    Color32::WHITE,
-                );
-                let text_x = badge.max.x + 8.0;
-                let max_width = (card.max.x - text_x - 8.0).max(16.0);
-                let name_galley = fit_text(
+                let text_x = chip.min.x + 28.0 * scale;
+                let max_width = (chip.max.x - 9.0 * scale - text_x).max(8.0);
+                let galley = fit_text(
                     painter,
                     name,
                     max_width,
-                    FontId::proportional(13.0),
-                    Color32::from_rgb(32, 33, 36),
+                    FontId::new(FILE_FONT * scale, FontFamily::Proportional),
+                    ui::INK,
                 );
-                painter.galley(
-                    Pos2::new(text_x, card.min.y + 4.0),
-                    name_galley,
-                    Color32::from_rgb(32, 33, 36),
-                );
-                painter.text(
-                    Pos2::new(text_x, card.max.y - 3.0),
-                    Align2::LEFT_BOTTOM,
-                    format_size(*size),
-                    FontId::proportional(11.0),
-                    Color32::from_gray(120),
-                );
+                let y = chip.center().y - galley.size().y / 2.0;
+                painter.galley(pos2(text_x, y), galley, ui::INK);
+                if selected {
+                    painter.rect_stroke(
+                        chip.expand(3.5),
+                        CornerRadius::same(9),
+                        Stroke::new(3.0, ui::alpha(ui::ACCENT, 33)),
+                        StrokeKind::Middle,
+                    );
+                    painter.rect_stroke(
+                        chip,
+                        CornerRadius::same(6),
+                        Stroke::new(2.0, ui::ACCENT),
+                        StrokeKind::Outside,
+                    );
+                }
             }
         }
     }
@@ -1669,11 +1653,6 @@ impl DesknoteApp {
                     self.recompute_dirty();
                 }
             }
-            Action::Toggle(mark) => {
-                if self.editor.toggle(&mut self.doc, mark) {
-                    self.changed = true;
-                }
-            }
             Action::DeleteNote => {
                 self.delete_confirm = true;
             }
@@ -1746,11 +1725,34 @@ impl DesknoteApp {
             crate::hotkeys::set_paused(false);
         }
         if let Some(combo) = chosen {
+            let others: Vec<&String> = match index {
+                0 => vec![&self.settings_hotkeys.paste, &self.settings_hotkeys.open, &self.settings_hotkeys.show],
+                1 => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.open, &self.settings_hotkeys.show],
+                2 => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.paste, &self.settings_hotkeys.show],
+                _ => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.paste, &self.settings_hotkeys.open],
+            };
+            if others.iter().any(|other| other.eq_ignore_ascii_case(&combo)) {
+                self.settings_error = Some("快捷键不能和已有的重复".to_string());
+                return;
+            }
+            let key = match index {
+                0 => "desknote.hotkey.copy",
+                1 => "desknote.hotkey.paste",
+                2 => "desknote.hotkey.open",
+                _ => "desknote.hotkey.show",
+            };
             match index {
-                0 => self.settings_hotkeys.copy = combo,
-                1 => self.settings_hotkeys.paste = combo,
-                2 => self.settings_hotkeys.open = combo,
-                _ => self.settings_hotkeys.show = combo,
+                0 => self.settings_hotkeys.copy = combo.clone(),
+                1 => self.settings_hotkeys.paste = combo.clone(),
+                2 => self.settings_hotkeys.open = combo.clone(),
+                _ => self.settings_hotkeys.show = combo.clone(),
+            }
+            match settings::set(key, Some(&combo)) {
+                Ok(()) => {
+                    let _ = crate::hotkeys::apply(self.settings_hotkeys.clone());
+                    self.settings_error = None;
+                }
+                Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
             }
         }
     }
@@ -1760,199 +1762,439 @@ impl DesknoteApp {
             return;
         }
         self.capture_hotkey(ui);
-        let current_cache_dir = self.store.cache_dir().to_path_buf();
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let width = 580.0_f32.min(screen.width() - 16.0);
+        let height = (screen.height() * 2.0 / 3.0).clamp(320.0, screen.height() - 24.0);
+        let mut close = false;
+        let mut start_recording: Option<usize> = None;
         let mut pick_save = false;
         let mut clear_save = false;
         let mut pick_cache = false;
         let mut reset_cache = false;
         let mut cleanup = false;
-        let mut save = false;
-        let mut close = false;
-        let mut start_recording: Option<usize> = None;
-        let labels = ["复制", "粘贴", "打开剪贴栏", "显示便笺"];
+        let recording = self.recording_hotkey;
+        let labels = ["复制到剪贴板", "粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
         let values = [
             self.settings_hotkeys.copy.clone(),
             self.settings_hotkeys.paste.clone(),
             self.settings_hotkeys.open.clone(),
             self.settings_hotkeys.show.clone(),
         ];
-        let recording = self.recording_hotkey;
-        egui::Modal::new(Id::unique(("settings", self.instance_id))).show(ui.ctx(), |ui| {
-            ui.set_width(500.0);
-            ui.heading("设置");
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(600.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("快捷键").strong());
-                    ui.add_space(4.0);
-                    for (index, label) in labels.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([110.0, 24.0], egui::Label::new(*label));
-                            let text = if recording == Some(index) {
-                                "按下快捷键…".to_string()
-                            } else {
-                                values[index].clone()
-                            };
-                            if ui
-                                .add_sized(
-                                    [220.0, 26.0],
-                                    egui::Button::new(text).selected(recording == Some(index)),
-                                )
-                                .clicked()
-                            {
-                                start_recording = Some(index);
-                            }
-                        });
-                    }
-                    ui.label(
-                        RichText::new("点击后按下新的组合，至少带 Ctrl、Alt 或 Shift；Esc 取消。")
-                            .small()
-                            .weak(),
-                    );
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("新便笺默认保存目录").strong());
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.settings_save_dir)
-                                .desired_width(300.0)
-                                .hint_text("未设置，保存时弹出选择框"),
-                        );
-                        if ui.button("选择…").clicked() {
-                            pick_save = true;
-                        }
-                        if ui.button("清空").clicked() {
-                            clear_save = true;
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("关闭主窗口时").strong());
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.settings_close_background, "后台运行（托盘）")
-                            .clicked()
-                        {
-                            self.settings_close_background = true;
-                        }
-                        if ui
-                            .selectable_label(!self.settings_close_background, "退出程序")
-                            .clicked()
-                        {
-                            self.settings_close_background = false;
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("自动添加到最近便笺").strong());
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.settings_auto_image, "截图");
-                        ui.checkbox(&mut self.settings_auto_text, "文字");
-                        ui.checkbox(&mut self.settings_auto_file, "文件");
-                    });
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("复制与启动").strong());
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.settings_delete_on_paste, "粘贴后删除原文");
-                    ui.label(
-                        RichText::new("在便笺里复制内容，到其他应用粘贴后自动删除便笺里的原文。")
-                            .small()
-                            .weak(),
-                    );
-                    let autostart_before = self.settings_autostart;
-                    if ui
-                        .checkbox(&mut self.settings_autostart, "开机自启（登录后驻留托盘）")
-                        .changed()
-                    {
-                        match settings::set_autostart(self.settings_autostart) {
-                            Ok(()) => self.settings_error = None,
-                            Err(error) => {
-                                self.settings_autostart = autostart_before;
-                                self.settings_error = Some(format!("设置开机自启失败：{error}"));
-                            }
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("附件保存方式").strong());
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(!self.settings_attachment_reference, "单独保存")
-                            .clicked()
-                        {
-                            self.settings_attachment_reference = false;
-                        }
-                        if ui
-                            .selectable_label(self.settings_attachment_reference, "引用原文件")
-                            .clicked()
-                        {
-                            self.settings_attachment_reference = true;
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("附件缓存位置").strong());
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("当前：{}", current_cache_dir.display()))
-                            .small()
-                            .weak(),
-                    );
-                    if !self.settings_cache_dir.trim().is_empty() {
-                        ui.label(
-                            RichText::new(format!(
-                                "保存后迁移到：{}",
-                                self.settings_cache_dir.trim()
-                            ))
-                            .small(),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("选择…").clicked() {
-                            pick_cache = true;
-                        }
-                        if ui.button("恢复默认").clicked() {
-                            reset_cache = true;
-                        }
-                        if ui.button("立即清理").clicked() {
-                            cleanup = true;
-                        }
-                    });
-                    if let Some(status) = &self.settings_cache_status {
-                        ui.label(RichText::new(status).small().weak());
-                    }
-
-                    if let Some(error) = &self.settings_error {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(error)
-                                .color(Color32::from_rgb(196, 50, 43))
-                                .small(),
-                        );
-                    }
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(format!("Desknote 原生版 {}", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .weak(),
-                    );
-                });
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("取消").clicked() {
+        let mut changed_auto = false;
+        let frame = egui::Frame::new()
+            .fill(ui::SURFACE)
+            .corner_radius(ui::radius(20.0))
+            .stroke(Stroke::new(1.0, ui::HAIR))
+            .inner_margin(egui::Margin::ZERO)
+            .shadow(egui::Shadow {
+                offset: [0, 20],
+                blur: 48,
+                spread: 0,
+                color: Color32::from_black_alpha(64),
+            });
+        let response = egui::Modal::new(Id::unique(("settings", self.instance_id)))
+            .area(
+                egui::Modal::default_area(Id::unique(("settings-area", self.instance_id)))
+                    .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0)),
+            )
+            .backdrop_color(ui::MODAL_SCRIM)
+            .frame(frame)
+            .show(&ctx, |ui| {
+                ui.set_width(width);
+                ui.set_height(height);
+                let painter = ui.painter().clone();
+                let (handle_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 11.0), Sense::hover());
+                painter.rect_filled(
+                    Rect::from_center_size(handle_rect.center(), egui::vec2(36.0, 5.0)),
+                    CornerRadius::same(3),
+                    Color32::from_rgb(0xcf, 0xd1, 0xd6),
+                );
+                let (header_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 42.0), Sense::hover());
+                painter.text(
+                    header_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "设置",
+                    FontId::new(17.0, FontFamily::Name("bold".into())),
+                    ui::INK,
+                );
+                let close_rect = Rect::from_min_size(
+                    pos2(header_rect.max.x - 10.0 - 32.0, header_rect.center().y - 16.0),
+                    egui::vec2(32.0, 32.0),
+                );
+                if ui::circle_button(
+                    ui,
+                    Id::unique(("settings-close", self.instance_id)),
+                    close_rect,
+                    Icon::Close,
+                    ui::CircleStyle::Glass,
+                    true,
+                )
+                .clicked()
+                {
                     close = true;
                 }
-                if ui.button("保存").clicked() {
-                    save = true;
-                }
+                let body_h = (height - 57.0).max(120.0);
+                ScrollArea::vertical()
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(22.0);
+                            ui.vertical(|ui| {
+                                let content_w = width - 44.0;
+                                ui.set_width(content_w);
+
+                                // 快捷键
+                                ui.add_space(6.0);
+                                settings_title(ui, content_w, "快捷键");
+                                for (index, label) in labels.iter().enumerate() {
+                                    let row = settings_row(ui, content_w, 46.0, index == 0, label, None);
+                                    let field = Rect::from_min_size(
+                                        pos2(row.max.x - 156.0, row.center().y - 15.0),
+                                        egui::vec2(156.0, 30.0),
+                                    );
+                                    let response = ui.interact(
+                                        field,
+                                        Id::unique(("hotkey-field", self.instance_id, index)),
+                                        Sense::click(),
+                                    );
+                                    let p = ui.painter().clone();
+                                    if recording == Some(index) {
+                                        p.rect_filled(field, ui::radius(8.0), Color32::WHITE);
+                                        p.rect_stroke(
+                                            field.expand(2.5),
+                                            ui::radius(10.0),
+                                            Stroke::new(2.0, ui::alpha(ui::ACCENT, 60)),
+                                            StrokeKind::Middle,
+                                        );
+                                        p.rect_stroke(
+                                            field,
+                                            ui::radius(8.0),
+                                            Stroke::new(1.0, ui::ACCENT),
+                                            StrokeKind::Inside,
+                                        );
+                                        p.text(
+                                            field.center(),
+                                            Align2::CENTER_CENTER,
+                                            "按下快捷键…",
+                                            FontId::proportional(11.5),
+                                            ui::ACCENT,
+                                        );
+                                    } else {
+                                        p.rect_filled(field, ui::radius(8.0), Color32::WHITE);
+                                        p.rect_stroke(
+                                            field,
+                                            ui::radius(8.0),
+                                            Stroke::new(1.0, ui::HAIR),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui::paint_keycaps(
+                                            &p,
+                                            ui,
+                                            field.shrink2(egui::vec2(10.0, 0.0)),
+                                            &values[index],
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        start_recording = Some(index);
+                                    }
+                                    if response.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                                settings_note(ui, content_w, "点击后按下新的组合，至少带 Ctrl、Alt、Shift 或 Win。");
+
+                                ui.add_space(22.0);
+                                settings_title(ui, content_w, "窗口");
+                                let row = settings_row(ui, content_w, 46.0, true, "后台运行", None);
+                                let sw = Rect::from_min_size(
+                                    pos2(row.max.x - 36.0, row.center().y - 10.0),
+                                    egui::vec2(36.0, 20.0),
+                                );
+                                let mut checked = self.settings_close_background;
+                                if ui::switch(
+                                    ui,
+                                    Id::unique(("set-close-bg", self.instance_id)),
+                                    sw,
+                                    &mut checked,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_close_background = checked;
+                                    let value = if checked { "background" } else { "quit" };
+                                    if let Err(error) = settings::set("desknote.closeBehavior", Some(value)) {
+                                        self.settings_error = Some(format!("保存失败：{error}"));
+                                    }
+                                }
+                                let row = settings_row(ui, content_w, 46.0, false, "开机自启", None);
+                                let sw = Rect::from_min_size(
+                                    pos2(row.max.x - 36.0, row.center().y - 10.0),
+                                    egui::vec2(36.0, 20.0),
+                                );
+                                let before = self.settings_autostart;
+                                let mut checked = self.settings_autostart;
+                                if ui::switch(
+                                    ui,
+                                    Id::unique(("set-autostart", self.instance_id)),
+                                    sw,
+                                    &mut checked,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_autostart = checked;
+                                    match settings::set_autostart(checked) {
+                                        Ok(()) => self.settings_error = None,
+                                        Err(error) => {
+                                            self.settings_autostart = before;
+                                            self.settings_error = Some(format!("设置开机自启失败：{error}"));
+                                        }
+                                    }
+                                }
+
+                                ui.add_space(22.0);
+                                settings_title(ui, content_w, "自动添加");
+                                for (i, (label, field)) in [
+                                    ("截图自动添加", 0usize),
+                                    ("文字自动添加", 1),
+                                    ("文件自动添加", 2),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let row = settings_row(ui, content_w, 46.0, i == 0, label, None);
+                                    let sw = Rect::from_min_size(
+                                        pos2(row.max.x - 36.0, row.center().y - 10.0),
+                                        egui::vec2(36.0, 20.0),
+                                    );
+                                    let mut checked = match field {
+                                        0 => self.settings_auto_image,
+                                        1 => self.settings_auto_text,
+                                        _ => self.settings_auto_file,
+                                    };
+                                    if ui::switch(
+                                        ui,
+                                        Id::unique(("set-auto", self.instance_id, field)),
+                                        sw,
+                                        &mut checked,
+                                    )
+                                    .clicked()
+                                    {
+                                        match field {
+                                            0 => self.settings_auto_image = checked,
+                                            1 => self.settings_auto_text = checked,
+                                            _ => self.settings_auto_file = checked,
+                                        }
+                                        changed_auto = true;
+                                    }
+                                }
+                                settings_note(ui, content_w, "按 Ctrl+V 粘贴（在便笺里或其他应用都算），或从剪贴板历史里选中这条内容后，对应条目会自动从便笺移除。单独保存模式下，超过 1 GB 的文件不会自动添加。");
+
+                                ui.add_space(22.0);
+                                settings_title(ui, content_w, "复制");
+                                let row = settings_row(ui, content_w, 46.0, true, "粘贴后删除原文", None);
+                                let sw = Rect::from_min_size(
+                                    pos2(row.max.x - 36.0, row.center().y - 10.0),
+                                    egui::vec2(36.0, 20.0),
+                                );
+                                let mut checked = self.settings_delete_on_paste;
+                                if ui::switch(
+                                    ui,
+                                    Id::unique(("set-delete-paste", self.instance_id)),
+                                    sw,
+                                    &mut checked,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_delete_on_paste = checked;
+                                    let value = if checked { "on" } else { "off" };
+                                    if let Err(error) = settings::set("desknote.deleteOnPaste", Some(value)) {
+                                        self.settings_error = Some(format!("保存失败：{error}"));
+                                    }
+                                }
+                                settings_note(ui, content_w, "在便笺里复制内容，到其他应用粘贴后，便笺里的原内容会自动删除。");
+
+                                ui.add_space(22.0);
+                                settings_title(ui, content_w, "文件");
+                                let row = settings_row(
+                                    ui,
+                                    content_w,
+                                    46.0,
+                                    true,
+                                    "保存位置",
+                                    if self.settings_save_dir.is_empty() {
+                                        Some("每次保存时询问")
+                                    } else {
+                                        None
+                                    },
+                                );
+                                let mut bx = row.max.x;
+                                let choose_w = 64.0;
+                                let choose_rect = Rect::from_min_size(
+                                    pos2(bx - choose_w, row.center().y - 16.0),
+                                    egui::vec2(choose_w, 32.0),
+                                );
+                                if ui::pill_button(
+                                    ui,
+                                    Id::unique(("set-save-choose", self.instance_id)),
+                                    choose_rect,
+                                    "选择…",
+                                    PillStyle::Glass,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    pick_save = true;
+                                }
+                                bx -= choose_w + 8.0;
+                                if !self.settings_save_dir.is_empty() {
+                                    let reset_w = 78.0;
+                                    let reset_rect = Rect::from_min_size(
+                                        pos2(bx - reset_w, row.center().y - 16.0),
+                                        egui::vec2(reset_w, 32.0),
+                                    );
+                                    if ui::pill_button(
+                                        ui,
+                                        Id::unique(("set-save-reset", self.instance_id)),
+                                        reset_rect,
+                                        "恢复默认",
+                                        PillStyle::Glass,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_save = true;
+                                    }
+                                }
+                                let row = settings_row(ui, content_w, 46.0, false, "附件保存方式", None);
+                                let seg_rect = Rect::from_min_size(
+                                    pos2(row.max.x - 168.0, row.center().y - 14.0),
+                                    egui::vec2(168.0, 28.0),
+                                );
+                                let selected = usize::from(self.settings_attachment_reference);
+                                if let Some(choice) = ui::segmented(
+                                    ui,
+                                    Id::unique(("set-attachment-mode", self.instance_id)),
+                                    seg_rect,
+                                    &["单独保存", "引用原文件"],
+                                    selected,
+                                ) {
+                                    self.settings_attachment_reference = choice == 1;
+                                    let mode = if choice == 1 { "reference" } else { "copy" };
+                                    if let Err(error) = settings::set("desknote.attachmentMode", Some(mode)) {
+                                        self.settings_error = Some(format!("保存失败：{error}"));
+                                    }
+                                }
+                                let row = settings_row(
+                                    ui,
+                                    content_w,
+                                    46.0,
+                                    false,
+                                    "附件缓存位置",
+                                    (!self.settings_cache_dir.is_empty()).then_some("缓存在自定义文件夹"),
+                                );
+                                let mut bx = row.max.x;
+                                let choose_rect = Rect::from_min_size(
+                                    pos2(bx - choose_w, row.center().y - 16.0),
+                                    egui::vec2(choose_w, 32.0),
+                                );
+                                if ui::pill_button(
+                                    ui,
+                                    Id::unique(("set-cache-choose", self.instance_id)),
+                                    choose_rect,
+                                    "选择…",
+                                    PillStyle::Glass,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    pick_cache = true;
+                                }
+                                bx -= choose_w + 8.0;
+                                if !self.settings_cache_dir.is_empty() {
+                                    let reset_w = 78.0;
+                                    let reset_rect = Rect::from_min_size(
+                                        pos2(bx - reset_w, row.center().y - 16.0),
+                                        egui::vec2(reset_w, 32.0),
+                                    );
+                                    if ui::pill_button(
+                                        ui,
+                                        Id::unique(("set-cache-reset", self.instance_id)),
+                                        reset_rect,
+                                        "恢复默认",
+                                        PillStyle::Glass,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        reset_cache = true;
+                                    }
+                                }
+                                let row = settings_row(ui, content_w, 46.0, false, "清理附件缓存", None);
+                                let clean_rect = Rect::from_min_size(
+                                    pos2(row.max.x - 78.0, row.center().y - 16.0),
+                                    egui::vec2(78.0, 32.0),
+                                );
+                                if ui::pill_button(
+                                    ui,
+                                    Id::unique(("set-cache-clean", self.instance_id)),
+                                    clean_rect,
+                                    "立即清理",
+                                    PillStyle::Glass,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    cleanup = true;
+                                }
+                                if !self.settings_save_dir.is_empty() {
+                                    settings_path(ui, content_w, "保存位置", &self.settings_save_dir);
+                                }
+                                let cache_path = self.store.cache_dir().to_string_lossy().into_owned();
+                                settings_path(ui, content_w, "附件缓存位置", &cache_path);
+                                if let Some(status) = &self.settings_cache_status {
+                                    settings_note(ui, content_w, status);
+                                }
+                                if let Some(error) = &self.settings_error {
+                                    settings_error(ui, content_w, error);
+                                }
+
+                                ui.add_space(22.0);
+                                settings_title(ui, content_w, "关于");
+                                let row = settings_row(ui, content_w, 46.0, true, "版本", None);
+                                ui.painter().text(
+                                    pos2(row.max.x, row.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    env!("CARGO_PKG_VERSION"),
+                                    FontId::proportional(13.0),
+                                    ui::INK2,
+                                );
+                                ui.add_space(28.0);
+                            });
+                        });
+                    });
             });
-        });
+        if response.should_close() {
+            close = true;
+        }
+        if changed_auto {
+            let keys = [
+                ("desknote.autoAddImage", self.settings_auto_image),
+                ("desknote.autoAddText", self.settings_auto_text),
+                ("desknote.autoAddFile", self.settings_auto_file),
+            ];
+            for (key, on) in keys {
+                if let Err(error) = settings::set(key, Some(if on { "on" } else { "off" })) {
+                    self.settings_error = Some(format!("保存失败：{error}"));
+                }
+            }
+            crate::autoadd::reload_settings();
+        }
         if let Some(index) = start_recording {
             if self.recording_hotkey != Some(index) {
                 self.stop_hotkey_recording();
@@ -1962,21 +2204,61 @@ impl DesknoteApp {
         }
         if pick_save {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.settings_save_dir = dir.to_string_lossy().into_owned();
+                let value = dir.to_string_lossy().into_owned();
+                match settings::set("desknote.saveDir", Some(&value)) {
+                    Ok(()) => {
+                        self.settings_save_dir = value;
+                        self.settings_error = None;
+                    }
+                    Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                }
             }
         }
         if clear_save {
-            self.settings_save_dir.clear();
+            match settings::set("desknote.saveDir", None) {
+                Ok(()) => {
+                    self.settings_save_dir.clear();
+                    self.settings_error = None;
+                }
+                Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+            }
         }
         if pick_cache {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.settings_cache_dir = dir.to_string_lossy().into_owned();
-                self.settings_cache_status = None;
+                let current = self.store.cache_dir().to_path_buf();
+                let target = dir.clone();
+                match crate::attachments::migrate_cache_dir(&current, &target) {
+                    Ok(_) => {
+                        let value = dir.to_string_lossy().into_owned();
+                        match settings::set("desknote.cacheDir", Some(&value)) {
+                            Ok(()) => {
+                                self.store = AttachmentStore::load();
+                                self.settings_cache_dir = value;
+                                self.settings_cache_status = Some("缓存已迁移到新位置".to_string());
+                                self.settings_error = None;
+                            }
+                            Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                        }
+                    }
+                    Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
+                }
             }
         }
         if reset_cache {
-            self.settings_cache_dir.clear();
-            self.settings_cache_status = None;
+            let current = self.store.cache_dir().to_path_buf();
+            let target = settings::default_cache_dir();
+            match crate::attachments::migrate_cache_dir(&current, &target) {
+                Ok(_) => match settings::set("desknote.cacheDir", None) {
+                    Ok(()) => {
+                        self.store = AttachmentStore::load();
+                        self.settings_cache_dir.clear();
+                        self.settings_cache_status = Some("已恢复默认缓存位置".to_string());
+                        self.settings_error = None;
+                    }
+                    Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                },
+                Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
+            }
         }
         if cleanup {
             let mut keep = crate::attachments::referenced_keys(&self.doc.to_html());
@@ -1985,91 +2267,9 @@ impl DesknoteApp {
             match crate::attachments::cleanup_now(&fresh, &keep) {
                 Ok(0) => self.settings_cache_status = Some("没有可清理的文件".to_string()),
                 Ok(count) => {
-                    self.settings_cache_status =
-                        Some(format!("已清理 {count} 个无引用文件"));
+                    self.settings_cache_status = Some(format!("已清理 {count} 个无引用文件"));
                 }
                 Err(error) => self.settings_error = Some(error),
-            }
-        }
-        if save {
-            self.stop_hotkey_recording();
-            if let Err(error) = crate::hotkeys::validate(&self.settings_hotkeys) {
-                self.settings_error = Some(error);
-                return;
-            }
-            let cache_draft = self.settings_cache_dir.trim().to_string();
-            let target_cache = if cache_draft.is_empty() {
-                settings::default_cache_dir()
-            } else {
-                PathBuf::from(&cache_draft)
-            };
-            if let Err(error) =
-                crate::attachments::migrate_cache_dir(&current_cache_dir, &target_cache)
-            {
-                self.settings_error = Some(format!("迁移缓存失败：{error}"));
-                return;
-            }
-            let value = self.settings_save_dir.trim().to_string();
-            let behavior = if self.settings_close_background {
-                "background"
-            } else {
-                "quit"
-            };
-            let mode = if self.settings_attachment_reference {
-                "reference"
-            } else {
-                "copy"
-            };
-            let result = settings::set(
-                "desknote.saveDir",
-                (!value.is_empty()).then_some(value.as_str()),
-            )
-            .and_then(|()| settings::set("desknote.closeBehavior", Some(behavior)))
-            .and_then(|()| {
-                settings::set(
-                    "desknote.autoAddImage",
-                    Some(if self.settings_auto_image { "on" } else { "off" }),
-                )
-            })
-            .and_then(|()| {
-                settings::set(
-                    "desknote.autoAddText",
-                    Some(if self.settings_auto_text { "on" } else { "off" }),
-                )
-            })
-            .and_then(|()| {
-                settings::set(
-                    "desknote.autoAddFile",
-                    Some(if self.settings_auto_file { "on" } else { "off" }),
-                )
-            })
-            .and_then(|()| {
-                settings::set(
-                    "desknote.deleteOnPaste",
-                    Some(if self.settings_delete_on_paste { "on" } else { "off" }),
-                )
-            })
-            .and_then(|()| settings::set("desknote.attachmentMode", Some(mode)))
-            .and_then(|()| {
-                settings::set(
-                    "desknote.cacheDir",
-                    (!cache_draft.is_empty()).then_some(cache_draft.as_str()),
-                )
-            })
-            .and_then(|()| settings::set("desknote.hotkey.copy", Some(&self.settings_hotkeys.copy)))
-            .and_then(|()| settings::set("desknote.hotkey.paste", Some(&self.settings_hotkeys.paste)))
-            .and_then(|()| settings::set("desknote.hotkey.open", Some(&self.settings_hotkeys.open)))
-            .and_then(|()| settings::set("desknote.hotkey.show", Some(&self.settings_hotkeys.show)));
-            match result {
-                Ok(()) => {
-                    let _ = crate::hotkeys::apply(self.settings_hotkeys.clone());
-                    crate::autoadd::reload_settings();
-                    self.store = AttachmentStore::load();
-                    self.settings_open = false;
-                    self.settings_error = None;
-                    self.message = Some("设置已保存".to_string());
-                }
-                Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
             }
         }
         if close {
@@ -2079,39 +2279,41 @@ impl DesknoteApp {
         }
     }
 
+    fn finish_close(&mut self, ctx: &egui::Context) {
+        self.dirty = false;
+        if self.hide_on_close() {
+            self.doc = NoteDoc::from_html(&self.saved_html.clone());
+            self.editor.document_replaced();
+            self.editor.select(self.doc.caret_at_start());
+            self.textures.clear();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        } else {
+            self.force_close = true;
+            self.should_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn show_delete_confirm(&mut self, ui: &Ui) {
         if !self.delete_confirm {
             return;
         }
-        let mut choice: Option<bool> = None;
-        egui::Modal::new(Id::unique(("delete-note-confirm", self.instance_id))).show(
+        let body = if self.path.is_some() {
+            "确定删除这个便笺吗？本地文件也会一起删除，且无法恢复。"
+        } else {
+            "确定删除这个便笺吗？内容无法恢复。"
+        };
+        let choice = ui::confirm_modal(
             ui.ctx(),
-            |ui| {
-                ui.set_width(340.0);
-                ui.heading("删除便笺");
-                ui.add_space(6.0);
-                if self.path.is_some() {
-                    ui.label("确定删除这个便笺吗？本地文件也会一起删除，且无法恢复。");
-                } else {
-                    ui.label("确定删除这个便笺吗？内容无法恢复。");
-                }
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("取消").clicked() {
-                        choice = Some(false);
-                    }
-                    let delete_button =
-                        egui::Button::new(RichText::new("删除").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(225, 72, 62));
-                    if ui.add(delete_button).clicked() {
-                        choice = Some(true);
-                    }
-                });
-            },
+            Id::unique(("delete-note-confirm", self.instance_id)),
+            "删除便笺",
+            body,
+            &[("取消", PillStyle::Glass), ("删除", PillStyle::Destructive)],
+            true,
         );
-        if let Some(confirm) = choice {
+        if let Some(index) = choice {
             self.delete_confirm = false;
-            if confirm {
+            if index == 1 {
                 self.delete_note();
             }
         }
@@ -2121,42 +2323,47 @@ impl DesknoteApp {
         let Some(pending) = self.confirm else {
             return;
         };
-        let mut choice: Option<bool> = None;
-        egui::Modal::new(Id::unique(("unsaved-confirm", self.instance_id))).show(ui.ctx(), |ui| {
-            ui.set_width(300.0);
-            ui.heading("有未保存的修改");
-            ui.add_space(6.0);
-            ui.label("继续操作会丢弃当前便笺的修改。");
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("取消").clicked() {
-                    choice = Some(false);
-                }
-                if ui.button("放弃修改").clicked() {
-                    choice = Some(true);
-                }
-            });
-        });
-        if let Some(discard) = choice {
-            self.confirm = None;
-            if discard {
-                match pending {
-                    Pending::Open => {
+        let ctx = ui.ctx().clone();
+        match pending {
+            Pending::Open => {
+                let choice = ui::confirm_modal(
+                    &ctx,
+                    Id::unique(("unsaved-confirm", self.instance_id)),
+                    "有未保存的修改",
+                    "继续操作会丢弃当前便笺的修改。",
+                    &[("取消", PillStyle::Glass), ("放弃修改", PillStyle::Destructive)],
+                    true,
+                );
+                if let Some(index) = choice {
+                    self.confirm = None;
+                    if index == 1 {
                         self.open_note();
                     }
-                    Pending::Close => {
-                        self.dirty = false;
-                        if self.hide_on_close() {
-                            self.doc = NoteDoc::from_html(&self.saved_html.clone());
-                            self.editor.document_replaced();
-                            self.editor.select(self.doc.caret_at_start());
-                            self.textures.clear();
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
-                        } else {
-                            self.force_close = true;
-                            self.should_close = true;
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            Pending::Close => {
+                let choice = ui::confirm_modal(
+                    &ctx,
+                    Id::unique(("unsaved-confirm", self.instance_id)),
+                    "内容尚未保存",
+                    "便笺里还有未保存的内容，要先保存吗？",
+                    &[
+                        ("取消", PillStyle::Glass),
+                        ("不保存", PillStyle::Destructive),
+                        ("保存并关闭", PillStyle::Filled),
+                    ],
+                    false,
+                );
+                if let Some(index) = choice {
+                    self.confirm = None;
+                    match index {
+                        1 => self.finish_close(&ctx),
+                        2 => {
+                            if self.save_note() {
+                                self.finish_close(&ctx);
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -2165,6 +2372,249 @@ impl DesknoteApp {
 }
 
 impl DesknoteApp {
+    fn show_topbar(
+        &mut self,
+        ui: &mut Ui,
+        screen: Rect,
+        interactive: bool,
+        actions: &mut Vec<Action>,
+        title_commit: &mut bool,
+        title_cancel: &mut bool,
+    ) {
+        let now = ui.input(|input| input.time);
+        let painter = ui.painter().clone();
+        let top = screen.min.y + 14.0;
+        let h = 36.0;
+        let mut x = screen.min.x + 16.0;
+
+        let more_rect = Rect::from_min_size(
+            pos2(screen.max.x - 16.0 - h, top),
+            egui::vec2(h, h),
+        );
+        let delete_rect = Rect::from_min_size(
+            pos2(more_rect.min.x - 10.0 - h, top),
+            egui::vec2(h, h),
+        );
+        let toolbar_right = delete_rect.min.x - 10.0;
+
+        // 新建窗口
+        let new_rect = Rect::from_min_size(pos2(x, top), egui::vec2(h, h));
+        if interactive
+            && ui::circle_button(
+                ui,
+                Id::unique(("tb-new", self.instance_id)),
+                new_rect,
+                Icon::NewWindow,
+                ui::CircleStyle::Glass,
+                true,
+            )
+            .clicked()
+        {
+            actions.push(Action::NewWindow);
+        }
+        x += h + 8.0;
+
+        // 打开 / 保存 / 全部便笺
+        let group_rect = Rect::from_min_size(pos2(x, top), egui::vec2(124.0, h));
+        ui::paint_group(&painter, group_rect);
+        let group_items = [
+            (Icon::Folder, Action::Open),
+            (Icon::Save, Action::Save),
+            (Icon::Grid, Action::OpenOverview),
+        ];
+        for (index, (icon, action)) in group_items.iter().enumerate() {
+            let item_rect = Rect::from_min_size(
+                pos2(group_rect.min.x + 4.0 + index as f32 * 40.0, group_rect.center().y - 14.0),
+                egui::vec2(36.0, 28.0),
+            );
+            if ui::toolbar_item(
+                ui,
+                Id::unique(("tb-item", self.instance_id, index)),
+                item_rect,
+                *icon,
+                interactive,
+            )
+            .clicked()
+            {
+                actions.push(*action);
+            }
+        }
+        x += 124.0 + 8.0;
+
+        // Title slot
+        let subtitle = self.dirty.then_some("未保存");
+        let bold_font = FontId::new(15.0, FontFamily::Name("bold".into()));
+        let title_natural = if self.title_editing {
+            190.0
+        } else {
+            ui::text_width(ui, &self.title, bold_font.clone()) + 8.0
+        };
+        let find_min = if self.find_open { 36.0 + 6.0 + 36.0 } else { 36.0 };
+        let max_title = (toolbar_right - x - 8.0 - find_min).max(48.0);
+        let title_w = title_natural.min(max_title);
+        let slot = Rect::from_min_size(pos2(x, top), egui::vec2(title_w, h));
+        if self.title_editing {
+            let input_rect = Rect::from_min_size(
+                pos2(slot.min.x, slot.center().y - 12.0),
+                egui::vec2(title_w.min(200.0), 24.0),
+            );
+            painter.rect_filled(input_rect, CornerRadius::same(6), ui::alpha(ui::INK, 15));
+            let response = ui.put(
+                input_rect,
+                TextEdit::singleline(&mut self.title_draft)
+                    .id(Id::unique(("title-edit", self.instance_id)))
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::symmetric(6, 3))
+                    .font(bold_font.clone())
+                    .text_color(ui::INK)
+                    .desired_width(input_rect.width()),
+            );
+            if self.title_focus_pending {
+                response.request_focus();
+                self.title_focus_pending = false;
+            }
+            if ui.input(|input| input.key_pressed(Key::Escape)) {
+                *title_cancel = true;
+            } else if ui.input(|input| input.key_pressed(Key::Enter))
+                || response.lost_focus()
+            {
+                *title_commit = true;
+            }
+        } else {
+            let response = ui.interact(
+                slot,
+                Id::unique(("tb-title", self.instance_id)),
+                if interactive { Sense::click() } else { Sense::hover() },
+            );
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+            if response.double_clicked() {
+                self.start_title_edit();
+            }
+            let galley = fit_text(
+                &painter,
+                &self.title,
+                (title_w - 8.0).max(8.0),
+                bold_font,
+                ui::INK,
+            );
+            let (title_y, sub_y) = if subtitle.is_some() {
+                (slot.center().y - 6.5, slot.center().y + 9.0)
+            } else {
+                (slot.center().y, slot.center().y)
+            };
+            painter.galley(
+                pos2(slot.min.x + 4.0, title_y - galley.size().y / 2.0),
+                galley,
+                ui::INK,
+            );
+            if let Some(sub) = subtitle {
+                painter.text(
+                    pos2(slot.min.x + 4.0, sub_y),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    FontId::proportional(11.0),
+                    ui::INK2,
+                );
+            }
+        }
+        x += title_w + 8.0;
+
+        // Find slot
+        let find_available = (toolbar_right - x).max(0.0);
+        if self.find_open {
+            let field_w = (find_available - 6.0 - 36.0).clamp(36.0, 280.0);
+            let field_rect =
+                Rect::from_min_size(pos2(x, top), egui::vec2(field_w, h));
+            let count = if self.find_query.is_empty() {
+                String::new()
+            } else if self.find_matches.is_empty() {
+                "无结果".to_string()
+            } else {
+                format!("{}/{}", self.find_index + 1, self.find_matches.len())
+            };
+            let response = ui::search_field(
+                ui,
+                Id::unique(("find-input", self.instance_id)),
+                field_rect,
+                &mut self.find_query,
+                "",
+                &count,
+                &mut self.find_focus_pending,
+            );
+            if response.changed() {
+                self.find_matches = self.doc.find_matches(&self.find_query);
+                self.find_index = 0;
+                self.find_scroll_pending = true;
+            }
+            let close_rect = Rect::from_min_size(
+                pos2(field_rect.max.x + 6.0, top),
+                egui::vec2(h, h),
+            );
+            if interactive
+                && ui::circle_button(
+                    ui,
+                    Id::unique(("find-close", self.instance_id)),
+                    close_rect,
+                    Icon::Close,
+                    ui::CircleStyle::Red,
+                    true,
+                )
+                .clicked()
+            {
+                self.close_find();
+            }
+        } else if interactive {
+            let find_rect = Rect::from_min_size(pos2(x, top), egui::vec2(h, h));
+            if ui::circle_button(
+                ui,
+                Id::unique(("find-open", self.instance_id)),
+                find_rect,
+                Icon::Search,
+                ui::CircleStyle::Glass,
+                true,
+            )
+            .clicked()
+            {
+                actions.push(Action::OpenFind);
+            }
+        }
+
+        // Right side: delete + more
+        if interactive
+            && ui::circle_button(
+                ui,
+                Id::unique(("tb-delete", self.instance_id)),
+                delete_rect,
+                Icon::Trash,
+                ui::CircleStyle::Red,
+                true,
+            )
+            .clicked()
+        {
+            actions.push(Action::DeleteNote);
+        }
+        if interactive
+            && ui::circle_button(
+                ui,
+                Id::unique(("tb-more", self.instance_id)),
+                more_rect,
+                Icon::More,
+                ui::CircleStyle::Glass,
+                true,
+            )
+            .clicked()
+        {
+            self.popup = Some(PopupState {
+                pos: pos2(more_rect.max.x - 160.0, more_rect.max.y + 6.0),
+                kind: PopupKind::TopMore,
+                opened: now,
+            });
+        }
+
+    }
+
     fn ui_window(&mut self, ui: &mut Ui) {
         let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
         if close_requested {
@@ -2179,10 +2629,6 @@ impl DesknoteApp {
                 self.should_close = true;
             }
         }
-        if self.viewer.is_some() {
-            self.show_viewer(ui);
-            return;
-        }
         let focused = self.editor.has_focus(ui.ctx());
         if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
             self.copy_selection_now(ui, true);
@@ -2192,10 +2638,26 @@ impl DesknoteApp {
                 self.paste_history_entry(&entry);
             }
         }
+        let now = ui.ctx().input(|input| input.time);
+        if self.message != self.last_message {
+            self.last_message = self.message.clone();
+            self.message_time = now;
+        }
+        if self.message.is_some() && now - self.message_time > 2.4 {
+            self.message = None;
+            self.last_message = None;
+        }
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
-        let dialog_open =
-            self.settings_open || self.confirm.is_some() || self.delete_confirm;
+        let dialog_open = self.settings_open
+            || self.confirm.is_some()
+            || self.delete_confirm
+            || self.viewer.is_some()
+            || self.popup.is_some();
+        let find_focused = self.find_open
+            && ui.ctx().memory(|memory| {
+                memory.has_focus(Id::unique(("find-input", self.instance_id)))
+            });
         ui.input_mut(|input| {
             if dialog_open {
                 return;
@@ -2239,9 +2701,6 @@ impl DesknoteApp {
                 actions.push(Action::ZoomReset);
             }
             if self.find_open {
-                let find_focused = ui.ctx().memory(|memory| {
-                    memory.has_focus(Id::unique(("find-input", self.instance_id)))
-                });
                 if input.consume_key(Modifiers::default(), Key::Escape) {
                     self.close_find();
                 } else if find_focused && input.consume_key(shift, Key::Enter) {
@@ -2295,180 +2754,22 @@ impl DesknoteApp {
 
         let mut title_commit = false;
         let mut title_cancel = false;
+        let screen = ui.ctx().content_rect();
+        let overlay_blocked = self.settings_open
+            || self.confirm.is_some()
+            || self.delete_confirm
+            || self.viewer.is_some()
+            || self.popup.is_some();
         if self.collapsed {
-            egui::Panel::top("collapse-grip")
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    let (_, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 14.0),
-                        Sense::click_and_drag(),
-                    );
-                    if response.drag_started() {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                });
-        } else {
-            egui::Panel::top("toolbar").show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if self.title_editing {
-                        let response = ui.add(
-                            TextEdit::singleline(&mut self.title_draft)
-                                .id(Id::unique(("title-edit", self.instance_id)))
-                                .frame(egui::Frame::NONE)
-                                .font(FontId::proportional(17.0))
-                                .desired_width(200.0),
-                        );
-                        if self.title_focus_pending {
-                            response.request_focus();
-                            self.title_focus_pending = false;
-                        }
-                        if ui.input(|input| input.key_pressed(Key::Escape)) {
-                            title_cancel = true;
-                        } else if ui.input(|input| input.key_pressed(Key::Enter))
-                            || response.lost_focus()
-                        {
-                            title_commit = true;
-                        }
-                    } else {
-                        let response = ui.add(
-                            egui::Label::new(RichText::new(&self.title).size(17.0).strong())
-                                .sense(Sense::click()),
-                        );
-                        if response.double_clicked() {
-                            self.start_title_edit();
-                        }
-                        response.on_hover_text("双击重命名");
-                    }
-                    ui.separator();
-                    if ui
-                        .button("新窗口")
-                        .on_hover_text("新建窗口 (Ctrl+N)")
-                        .clicked()
-                    {
-                        actions.push(Action::NewWindow);
-                    }
-                    if ui.button("打开").on_hover_text("打开 (Ctrl+O)").clicked() {
-                        actions.push(Action::Open);
-                    }
-                    if ui.button("保存").on_hover_text("保存 (Ctrl+S)").clicked() {
-                        actions.push(Action::Save);
-                    }
-                    if ui.button("全部便笺").clicked() {
-                        actions.push(Action::OpenOverview);
-                    }
-                    ui.separator();
-                    let bold = self.editor.marked(&self.doc, Mark::Bold) == Some(true);
-                    if ui.selectable_label(bold, RichText::new("B").strong()).clicked() {
-                        actions.push(Action::Toggle(Mark::Bold));
-                    }
-                    let italic = self.editor.marked(&self.doc, Mark::Italic) == Some(true);
-                    if ui
-                        .selectable_label(italic, RichText::new("I").italics())
-                        .clicked()
-                    {
-                        actions.push(Action::Toggle(Mark::Italic));
-                    }
-                    let underline = self.editor.marked(&self.doc, Mark::Underline) == Some(true);
-                    if ui
-                        .selectable_label(underline, RichText::new("U").underline())
-                        .clicked()
-                    {
-                        actions.push(Action::Toggle(Mark::Underline));
-                    }
-                    let strike = self.editor.marked(&self.doc, Mark::Strike) == Some(true);
-                    if ui
-                        .selectable_label(strike, RichText::new("S").strikethrough())
-                        .clicked()
-                    {
-                        actions.push(Action::Toggle(Mark::Strike));
-                    }
-                    ui.separator();
-                    if ui.button("撤销").clicked() {
-                        actions.push(Action::Undo);
-                    }
-                    if ui.button("重做").clicked() {
-                        actions.push(Action::Redo);
-                    }
-                    ui.separator();
-                    if self.find_open {
-                        let response = ui.add(
-                            TextEdit::singleline(&mut self.find_query)
-                                .id(Id::unique(("find-input", self.instance_id)))
-                                .hint_text("查找")
-                                .desired_width(150.0),
-                        );
-                        if self.find_focus_pending {
-                            response.request_focus();
-                            self.find_focus_pending = false;
-                        }
-                        if response.changed() {
-                            self.find_matches = self.doc.find_matches(&self.find_query);
-                            self.find_index = 0;
-                            self.find_scroll_pending = true;
-                        }
-                        let count = if self.find_query.is_empty() {
-                            String::new()
-                        } else if self.find_matches.is_empty() {
-                            "无结果".to_string()
-                        } else {
-                            format!("{}/{}", self.find_index + 1, self.find_matches.len())
-                        };
-                        ui.label(RichText::new(count).small().weak());
-                        if ui.button("↑").on_hover_text("上一个 (Shift+Enter)").clicked() {
-                            self.step_find(-1);
-                        }
-                        if ui.button("↓").on_hover_text("下一个 (Enter)").clicked() {
-                            self.step_find(1);
-                        }
-                        if ui.button("×").on_hover_text("关闭查找 (Esc)").clicked() {
-                            self.close_find();
-                        }
-                    } else if ui
-                        .button("查找")
-                        .on_hover_text("查找 (Ctrl+F)")
-                        .clicked()
-                    {
-                        actions.push(Action::OpenFind);
-                    }
-                    ui.separator();
-                    if ui.button("−").on_hover_text("缩小 (Ctrl+-)").clicked() {
-                        actions.push(Action::ZoomOut);
-                    }
-                    if ui
-                        .button(format!("{:.0}%", self.zoom * 100.0))
-                        .on_hover_text("重置缩放 (Ctrl+0)")
-                        .clicked()
-                    {
-                        actions.push(Action::ZoomReset);
-                    }
-                    if ui.button("+").on_hover_text("放大 (Ctrl+=)").clicked() {
-                        actions.push(Action::ZoomIn);
-                    }
-                    if ui
-                        .button("收纳")
-                        .on_hover_text("收纳窗口 (Ctrl+Shift+M)")
-                        .clicked()
-                    {
-                        actions.push(Action::ToggleCollapse);
-                    }
-                    if ui.button("设置").clicked() {
-                        actions.push(Action::OpenSettings);
-                    }
-                    let delete_button = egui::Button::new(
-                        RichText::new("删除").color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(225, 72, 62));
-                    if ui
-                        .add(delete_button)
-                        .on_hover_text("删除便笺")
-                        .clicked()
-                    {
-                        actions.push(Action::DeleteNote);
-                    }
-                });
-                ui.add_space(4.0);
-            });
+            let grip = Rect::from_min_size(screen.min, egui::vec2(screen.width(), 12.0));
+            let response = ui.interact(
+                grip,
+                Id::unique(("collapse-grip", self.instance_id)),
+                Sense::click_and_drag(),
+            );
+            if response.drag_started() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
         }
         if title_cancel {
             self.title_editing = false;
@@ -2477,100 +2778,89 @@ impl DesknoteApp {
             self.commit_title();
         }
 
-        if !self.collapsed {
-            egui::Panel::bottom("status").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let file = self
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "尚未保存".to_string());
-                    ui.label(RichText::new(file).small());
-                    if self.dirty {
-                        ui.label(
-                            RichText::new("● 未保存")
-                                .small()
-                                .color(Color32::from_rgb(196, 50, 43)),
-                        );
-                    } else {
-                        ui.label(RichText::new("已保存").small().weak());
-                    }
-                    if !selection_label.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(&selection_label)
-                                .small()
-                                .color(Color32::from_rgb(60, 60, 66)),
-                        );
-                    }
-                    if let Some(message) = &self.message {
-                        ui.separator();
-                        ui.label(RichText::new(message).small());
-                    }
-                });
-            });
-        }
-
-        let ink = Color32::from_rgb(32, 33, 36);
+        let ink = ui::INK;
         let matches = if self.find_open {
             self.find_matches.clone()
         } else {
             Vec::new()
         };
-        egui::CentralPanel::default().show(ui, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if !self.settings_open
-                        && self.confirm.is_none()
-                        && !self.delete_confirm
-                        && self.viewer.is_none()
-                    {
-                        let seq_before = crate::clipboard::written_sequence();
-                        let selection_before = self.editor.selection().cloned();
-                        let input_changed = self.editor.input(ui, &mut self.doc);
-                        self.changed |= input_changed;
-                        if !input_changed
-                            && crate::clipboard::written_sequence() != seq_before
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::WHITE))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if !self.settings_open
+                            && self.confirm.is_none()
+                            && !self.delete_confirm
+                            && self.viewer.is_none()
+                            && self.popup.is_none()
                         {
-                            if let Some(selection) = selection_before {
-                                if !selection.is_caret() {
-                                    let anchor =
-                                        (selection.anchor.paragraph, selection.anchor.offset);
-                                    let focus =
-                                        (selection.focus.paragraph, selection.focus.offset);
-                                    let (from, to) = if anchor <= focus {
-                                        (selection.anchor, selection.focus)
-                                    } else {
-                                        (selection.focus, selection.anchor)
-                                    };
-                                    self.register_pending_delete(&from, &to);
+                            let seq_before = crate::clipboard::written_sequence();
+                            let selection_before = self.editor.selection().cloned();
+                            let input_changed = self.editor.input(ui, &mut self.doc);
+                            self.changed |= input_changed;
+                            if !input_changed
+                                && crate::clipboard::written_sequence() != seq_before
+                            {
+                                if let Some(selection) = selection_before {
+                                    if !selection.is_caret() {
+                                        let anchor =
+                                            (selection.anchor.paragraph, selection.anchor.offset);
+                                        let focus =
+                                            (selection.focus.paragraph, selection.focus.offset);
+                                        let (from, to) = if anchor <= focus {
+                                            (selection.anchor, selection.focus)
+                                        } else {
+                                            (selection.focus, selection.anchor)
+                                        };
+                                        self.register_pending_delete(&from, &to);
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    ui.add_space(if self.collapsed { 8.0 } else { 16.0 });
-                    ui.horizontal(|ui| {
-                        let pad = if self.collapsed { 12.0 } else { 24.0 };
-                        ui.add_space(pad);
-                        ui.vertical(|ui| {
-                            let width = (ui.available_width() - pad).max(if self.collapsed {
-                                80.0
-                            } else {
-                                120.0
+                        let collapsed = self.collapsed;
+                        let full_w = ui.available_width();
+                        let page_pad = if collapsed {
+                            16.0
+                        } else if screen.width() <= 720.0 {
+                            22.0
+                        } else {
+                            48.0
+                        };
+                        ui.add_space(if collapsed { 12.0 } else { 68.0 });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(page_pad);
+                            ui.vertical(|ui| {
+                                let width = (full_w - 2.0 * page_pad).max(if collapsed {
+                                    80.0
+                                } else {
+                                    120.0
+                                });
+                                let count = self.doc.paragraph_count();
+                                for index in 0..count {
+                                    self.draw_paragraph(ui, index, width, ink, &matches);
+                                    ui.add_space(if collapsed { 2.0 } else { 4.0 });
+                                }
+                                ui.add_space(if collapsed { 14.0 } else { 64.0 });
                             });
-                            let count = self.doc.paragraph_count();
-                            for index in 0..count {
-                                self.draw_paragraph(ui, index, width, ink, &matches);
-                                ui.add_space(if self.collapsed { 2.0 } else { 4.0 });
-                            }
-                            ui.add_space(80.0);
                         });
                     });
-                });
-        });
+                if !self.collapsed {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
+                        self.show_topbar(
+                            ui,
+                            screen,
+                            !overlay_blocked,
+                            &mut actions,
+                            &mut title_commit,
+                            &mut title_cancel,
+                        );
+                    });
+                }
+            });
 
         if self.find_open {
             self.refresh_find();
@@ -2579,24 +2869,169 @@ impl DesknoteApp {
         if !self.collapsed
             && !selection_label.is_empty()
             && self.editor.has_focus(ui.ctx())
+            && self.viewer.is_none()
         {
             egui::Area::new(Id::unique(("selection-pill", self.instance_id)))
-                .anchor(Align2::CENTER_BOTTOM, [0.0, -18.0])
+                .anchor(Align2::RIGHT_BOTTOM, [-16.0, -14.0])
                 .order(egui::Order::Foreground)
+                .interactable(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 240))
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(14, 7))
-                        .stroke(Stroke::new(1.0, Color32::from_black_alpha(18)))
+                        .fill(Color32::from_rgba_unmultiplied(252, 252, 252, 235))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(egui::Margin::symmetric(11, 5))
+                        .stroke(Stroke::new(1.0, ui::alpha(ui::INK, 18)))
+                        .shadow(egui::Shadow {
+                            offset: [0, 2],
+                            blur: 8,
+                            spread: 0,
+                            color: Color32::from_black_alpha(18),
+                        })
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&selection_label)
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(60, 60, 66)),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&selection_label)
+                                        .size(11.5)
+                                        .color(Color32::from_rgba_unmultiplied(0, 0, 0, 153)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                 });
+        }
+
+        if !self.collapsed && !overlay_blocked {
+            if let Some(message) = self.message.clone() {
+                egui::Area::new(Id::unique(("toast", self.instance_id)))
+                    .anchor(Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(32, 33, 36, 220))
+                            .corner_radius(CornerRadius::same(13))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(message).size(12.0).color(Color32::WHITE));
+                            });
+                    });
+                let elapsed = now - self.message_time;
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f32((2.4 - elapsed).max(0.0) as f32));
+            }
+        }
+
+        // Popup menu (topbar more / editor context / file chip context)
+        if let Some(popup) = self.popup.take() {
+            let has_selection = self
+                .editor
+                .selection()
+                .is_some_and(|selection| !selection.is_caret());
+            let (rows, width) = match &popup.kind {
+                PopupKind::TopMore => (
+                    vec![ui::MenuRow::Item(ui::MenuEntry {
+                        label: "设置".to_string(),
+                        hint: None,
+                        icon: Some(Icon::Gear),
+                        destructive: false,
+                        enabled: true,
+                    })],
+                    160.0,
+                ),
+                PopupKind::EditorMenu => (
+                    vec![
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "剪切".to_string(),
+                            hint: Some("Ctrl+X".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: has_selection,
+                        }),
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "复制".to_string(),
+                            hint: Some("Ctrl+C".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: has_selection,
+                        }),
+                        ui::MenuRow::Separator,
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "全选".to_string(),
+                            hint: Some("Ctrl+A".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: true,
+                        }),
+                    ],
+                    210.0,
+                ),
+                PopupKind::FileMenu(_) => (
+                    vec![
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "使用默认应用打开".to_string(),
+                            hint: None,
+                            icon: None,
+                            destructive: false,
+                            enabled: true,
+                        }),
+                        ui::MenuRow::Separator,
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "剪切".to_string(),
+                            hint: Some("Ctrl+X".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: has_selection,
+                        }),
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "复制".to_string(),
+                            hint: Some("Ctrl+C".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: has_selection,
+                        }),
+                        ui::MenuRow::Separator,
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "全选".to_string(),
+                            hint: Some("Ctrl+A".to_string()),
+                            icon: None,
+                            destructive: false,
+                            enabled: true,
+                        }),
+                    ],
+                    230.0,
+                ),
+            };
+            let outcome = ui::popup_menu(
+                ui.ctx(),
+                Id::unique(("popup-menu", self.instance_id)),
+                popup.pos,
+                &rows,
+                width,
+            );
+            match outcome {
+                ui::MenuOutcome::Open => self.popup = Some(popup),
+                ui::MenuOutcome::Dismissed => {
+                    if (now - popup.opened).abs() < 0.0001 {
+                        self.popup = Some(popup);
+                    }
+                }
+                ui::MenuOutcome::Chosen(index) => match &popup.kind {
+                    PopupKind::TopMore => actions.push(Action::OpenSettings),
+                    PopupKind::EditorMenu => match index {
+                        0 => actions.push(Action::Cut),
+                        1 => actions.push(Action::Copy),
+                        3 => actions.push(Action::SelectAll),
+                        _ => {}
+                    },
+                    PopupKind::FileMenu(media) => match index {
+                        0 => self.open_media_file(media),
+                        2 => actions.push(Action::Cut),
+                        3 => actions.push(Action::Copy),
+                        5 => actions.push(Action::SelectAll),
+                        _ => {}
+                    },
+                },
+            }
         }
 
         if self.changed {
@@ -2637,7 +3072,15 @@ impl NativeApp {
         let ctx = &cc.egui_ctx;
         crate::instance::set_context(ctx.clone());
         crate::deletepaste::set_context(ctx.clone());
-        ctx.set_visuals(egui::Visuals::light());
+        let mut visuals = egui::Visuals::light();
+        visuals.panel_fill = Color32::WHITE;
+        visuals.window_fill = Color32::WHITE;
+        visuals.override_text_color = Some(ui::INK);
+        visuals.selection.bg_fill = ui::alpha(ui::ACCENT, 56);
+        visuals.selection.stroke = Stroke::new(1.0, ui::ACCENT);
+        visuals.widgets.noninteractive.bg_fill = Color32::WHITE;
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(245, 245, 247);
+        ctx.set_visuals(visuals);
         let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
@@ -2935,8 +3378,8 @@ impl eframe::App for NativeApp {
             } else {
                 let id = egui::ViewportId::from_hash_of("overview-window");
                 let builder = egui::ViewportBuilder::default()
-                    .with_inner_size([900.0, 640.0])
-                    .with_min_inner_size([520.0, 360.0])
+                    .with_inner_size([1040.0, 720.0])
+                    .with_min_inner_size([640.0, 480.0])
                     .with_title("全部便笺");
                 self.overview = Some((id, builder, Overview::new()));
                 self.focus_overview = true;
@@ -3008,6 +3451,121 @@ fn clamp_zoom(value: f32) -> f32 {
     (value.clamp(0.4, 3.0) * 10.0).round() / 10.0
 }
 
+fn settings_title(ui: &mut Ui, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.min.x, rect.min.y + 12.0),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::new(12.0, FontFamily::Name("bold".into())),
+        ui::INK2,
+    );
+}
+
+fn settings_row(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    first: bool,
+    label: &str,
+    hint: Option<&str>,
+) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    if !first {
+        painter.line_segment(
+            [
+                pos2(rect.min.x, rect.min.y + 0.5),
+                pos2(rect.max.x, rect.min.y + 0.5),
+            ],
+            Stroke::new(1.0, ui::HAIR),
+        );
+    }
+    if let Some(hint) = hint {
+        painter.text(
+            pos2(rect.min.x, rect.center().y - 7.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            ui::INK,
+        );
+        painter.text(
+            pos2(rect.min.x, rect.center().y + 9.0),
+            Align2::LEFT_CENTER,
+            hint,
+            FontId::proportional(11.0),
+            ui::INK3,
+        );
+    } else {
+        painter.text(
+            pos2(rect.min.x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            ui::INK,
+        );
+    }
+    rect
+}
+
+fn settings_note(ui: &mut Ui, width: f32, text: &str) {
+    ui.add_space(8.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(ui::INK2)).wrap());
+        },
+    );
+}
+
+fn settings_error(ui: &mut Ui, width: f32, text: &str) {
+    ui.add_space(6.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(11.5)
+                        .color(Color32::from_rgb(0xc0, 0x39, 0x2b)),
+                )
+                .wrap(),
+            );
+        },
+    );
+}
+
+fn settings_path(ui: &mut Ui, width: f32, label: &str, path: &str) {
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.text(
+        pos2(rect.min.x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(11.0, FontFamily::Name("bold".into())),
+        ui::INK2,
+    );
+    let label_w = ui::text_width(ui, label, FontId::new(11.0, FontFamily::Name("bold".into())));
+    let max_w = (width - label_w - 6.0).max(20.0);
+    let galley = fit_text(
+        &painter,
+        path,
+        max_w,
+        FontId::proportional(11.0),
+        ui::INK3,
+    );
+    painter.galley(
+        pos2(rect.min.x + label_w + 6.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ui::INK3,
+    );
+}
+
 fn text_format(marks: Marks, ink: Color32, size: f32, line_height: f32) -> TextFormat {
     let family = if marks.bold() {
         FontFamily::Name("bold".into())
@@ -3033,6 +3591,23 @@ fn atom_format(font_size: f32, line_height: f32) -> TextFormat {
     );
     format.line_height = Some(line_height);
     format
+}
+
+fn atom_units(ui: &Ui, width: f32, font_size: f32) -> usize {
+    let m_width = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                "M".to_string(),
+                FontId::new(font_size, FontFamily::Proportional),
+                Color32::BLACK,
+            )
+            .size()
+            .x
+    });
+    if m_width <= 0.0 {
+        return 1;
+    }
+    (width / m_width).ceil().max(1.0) as usize
 }
 
 fn galley_range_rect(galley: &egui::Galley, start: usize, end: usize) -> Option<Rect> {
@@ -3138,15 +3713,6 @@ fn combo_name(
     Some(parts.join("+"))
 }
 
-fn format_size(size: u64) -> String {
-    if size < 1024 {
-        format!("{size} B")
-    } else if size < 1024 * 1024 {
-        format!("{:.1} KB", size as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-    }
-}
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
