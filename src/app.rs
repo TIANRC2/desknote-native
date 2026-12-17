@@ -13,7 +13,9 @@ use eframe::egui::{
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
-use egui_richedit::{Clipboard, Laid, Model, ParagraphJob, Position, RichEdit, Selection};
+use egui::text::CCursor;
+use egui::text_selection::visuals::paint_text_cursor;
+use egui_richedit::{Clipboard, Laid, Mark, Model, ParagraphJob, Position, RichEdit, Selection};
 
 use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
@@ -43,6 +45,13 @@ struct PopupState {
     pos: Pos2,
     kind: PopupKind,
     opened: f64,
+}
+
+struct ImeState {
+    text: String,
+    cursor: usize,
+    active: Option<(usize, usize)>,
+    had_range: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +237,11 @@ pub struct DesknoteApp {
     title_draft: String,
     title_focus_pending: bool,
     popup: Option<PopupState>,
+    ime: Option<ImeState>,
+    ime_activity: f64,
+    ime_ignore_commit: bool,
+    ime_interrupt: bool,
+    window_focused: bool,
     last_message: Option<String>,
     message_time: f64,
 }
@@ -292,6 +306,11 @@ impl DesknoteApp {
             title_draft: String::new(),
             title_focus_pending: false,
             popup: None,
+            ime: None,
+            ime_activity: 0.0,
+            ime_ignore_commit: false,
+            ime_interrupt: false,
+            window_focused: true,
             last_message: None,
             message_time: 0.0,
         };
@@ -530,8 +549,191 @@ impl DesknoteApp {
         ctx.request_repaint();
     }
 
+    fn clear_ime(&mut self) {
+        self.ime = None;
+        self.ime_activity = 0.0;
+        self.ime_ignore_commit = false;
+        self.ime_interrupt = false;
+    }
+
+    fn cancel_ime(&mut self) {
+        if self.ime.take().is_some() {
+            self.ime_ignore_commit = true;
+            self.ime_interrupt = true;
+        }
+    }
+
+    fn marks_at_selection(&self, selection: &Selection<usize>) -> Marks {
+        let current = self.editor.selection();
+        let is_current = current.is_some_and(|current| {
+            current.anchor.paragraph == selection.anchor.paragraph
+                && current.anchor.offset == selection.anchor.offset
+                && current.focus.paragraph == selection.focus.paragraph
+                && current.focus.offset == selection.focus.offset
+        });
+        let mut marks = Marks::default();
+        if is_current {
+            for mark in [Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike] {
+                if self.editor.marked(&self.doc, mark) == Some(true) {
+                    marks.set(mark, true);
+                }
+            }
+            return marks;
+        }
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let start = if anchor <= focus {
+            selection.anchor.clone()
+        } else {
+            selection.focus.clone()
+        };
+        if let Some(cells) = self.doc.paragraph_cells(start.paragraph) {
+            let idx = if start.offset > 0 {
+                (start.offset - 1).min(cells.len().saturating_sub(1))
+            } else {
+                0
+            };
+            if let Some(Cell::Text(_, cell_marks, _)) = cells.get(idx) {
+                marks = *cell_marks;
+            }
+        }
+        marks
+    }
+
+    /// Insert text (IME commit / clicked-away preedit) replacing the selection,
+    /// keeping the surrounding marks so it matches normal typing.
+    fn insert_committed_text(&mut self, selection: &Selection<usize>, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let marks = self.marks_at_selection(selection);
+        let mut body = String::new();
+        for ch in text.chars() {
+            match ch {
+                '&' => body.push_str("&amp;"),
+                '<' => body.push_str("&lt;"),
+                '>' => body.push_str("&gt;"),
+                '\r' => {}
+                '\n' => body.push_str("<br>"),
+                _ => body.push(ch),
+            }
+        }
+        if marks.strike() {
+            body = format!("<s>{body}</s>");
+        }
+        if marks.underline() {
+            body = format!("<u>{body}</u>");
+        }
+        if marks.italic() {
+            body = format!("<em>{body}</em>");
+        }
+        if marks.bold() {
+            body = format!("<strong>{body}</strong>");
+        }
+        let html = format!("<p>{body}</p>");
+        let Some(position) = self.doc.insert_html(selection, &html) else {
+            return false;
+        };
+        self.editor.document_replaced();
+        self.editor.select(Selection::caret(position));
+        self.changed = true;
+        true
+    }
+
+    fn delete_surrounding(&mut self, before_chars: usize, after_chars: usize) -> bool {
+        if before_chars == 0 && after_chars == 0 {
+            return false;
+        }
+        let Some(selection) = self.editor.selection().cloned() else {
+            return false;
+        };
+        let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+        let focus = (selection.focus.paragraph, selection.focus.offset);
+        let (mut from, mut to) = if anchor <= focus {
+            (selection.anchor.clone(), selection.focus.clone())
+        } else {
+            (selection.focus.clone(), selection.anchor.clone())
+        };
+        let mut remaining = before_chars;
+        while remaining > 0 {
+            if from.offset > 0 {
+                from.offset -= 1;
+                remaining -= 1;
+            } else if from.paragraph > 0 {
+                from.paragraph -= 1;
+                from.offset = self
+                    .doc
+                    .paragraph_cells(from.paragraph)
+                    .map(|cells| cells.len())
+                    .unwrap_or(0);
+                if from.offset > 0 {
+                    from.offset -= 1;
+                }
+                remaining -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut remaining = after_chars;
+        while remaining > 0 {
+            let len = self
+                .doc
+                .paragraph_cells(to.paragraph)
+                .map(|cells| cells.len())
+                .unwrap_or(0);
+            if to.offset < len {
+                to.offset += 1;
+                remaining -= 1;
+            } else if to.paragraph + 1 < self.doc.paragraph_count() {
+                to.paragraph += 1;
+                to.offset = 0;
+                let next_len = self
+                    .doc
+                    .paragraph_cells(to.paragraph)
+                    .map(|cells| cells.len())
+                    .unwrap_or(0);
+                if next_len > 0 {
+                    to.offset = 1;
+                }
+                remaining -= 1;
+            } else {
+                break;
+            }
+        }
+        if (from.paragraph, from.offset) >= (to.paragraph, to.offset) {
+            return false;
+        }
+        if self.doc.remove_range(&from, &to) {
+            self.editor.document_replaced();
+            self.editor.select(Selection::caret(from));
+            self.changed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn commit_ime_on_click(&mut self) {
+        let Some(state) = self.ime.take() else {
+            return;
+        };
+        if state.text.is_empty() {
+            return;
+        }
+        let selection = self
+            .editor
+            .selection()
+            .cloned()
+            .unwrap_or_else(|| self.doc.caret_at_start());
+        if self.insert_committed_text(&selection, &state.text) {
+            self.ime_ignore_commit = true;
+            self.ime_interrupt = true;
+        }
+    }
+
     fn new_note(&mut self) {
         self.close_find();
+        self.clear_ime();
         self.title_editing = false;
         self.textures.clear();
         self.doc = NoteDoc::empty();
@@ -564,6 +766,7 @@ impl DesknoteApp {
         match fs::read_to_string(path) {
             Ok(html) => {
                 self.close_find();
+                self.clear_ime();
                 self.title_editing = false;
                 self.textures.clear();
                 self.doc = NoteDoc::from_html(&html);
@@ -1264,8 +1467,41 @@ impl DesknoteApp {
             ..Default::default()
         });
         let mut media_cells: Vec<(usize, Media)> = Vec::new();
+        let preedit_target = self
+            .ime
+            .as_ref()
+            .filter(|ime| !ime.text.is_empty() && self.editor.has_focus(ui.ctx()))
+            .and_then(|ime| {
+                let selection = self.editor.selection()?;
+                let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+                let focus = (selection.focus.paragraph, selection.focus.offset);
+                let start = if anchor <= focus { anchor } else { focus };
+                let len = ime.text.chars().count();
+                let cursor = ime.cursor.min(len);
+                let active = ime.active.map(|(start, end)| {
+                    let start = start.min(len);
+                    (start, end.min(len).max(start))
+                });
+                Some((start.0, start.1, cursor, active))
+            });
+        let preedit_text = self
+            .ime
+            .as_ref()
+            .filter(|ime| !ime.text.is_empty())
+            .map(|ime| ime.text.clone())
+            .unwrap_or_default();
         let mut i = 0;
         while i < cells.len() {
+            if let Some((paragraph, offset, _, active)) = preedit_target {
+                if paragraph == index && offset == i {
+                    let marks = match &cells[i] {
+                        Cell::Text(_, marks, _) => *marks,
+                        _ => Marks::default(),
+                    };
+                    let format = text_format(marks, ink, text_size, line_height);
+                    push_preedit_atoms(&mut job, &preedit_text, active, format);
+                }
+            }
             match &cells[i] {
                 Cell::Media(media, _) => {
                     media_cells.push((i, media.clone()));
@@ -1297,6 +1533,11 @@ impl DesknoteApp {
                     let highlight = highlight_at(i);
                     let mut run = String::new();
                     while i < cells.len() {
+                        if let Some((paragraph, offset, _, _)) = preedit_target {
+                            if paragraph == index && offset == i && !run.is_empty() {
+                                break;
+                            }
+                        }
                         match &cells[i] {
                             Cell::Text(c, m, _) if *m == marks && highlight_at(i) == highlight => {
                                 run.push(*c);
@@ -1315,6 +1556,12 @@ impl DesknoteApp {
                 }
             }
         }
+        if let Some((paragraph, offset, _, active)) = preedit_target {
+            if paragraph == index && offset == i {
+                let format = text_format(Marks::default(), ink, text_size, line_height);
+                push_preedit_atoms(&mut job, &preedit_text, active, format);
+            }
+        }
         if job.is_empty() {
             job.atom(
                 " ",
@@ -1328,6 +1575,21 @@ impl DesknoteApp {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
         let origin = rect.min;
+        let preedit_geom = preedit_target.and_then(|(paragraph, offset, cursor, _)| {
+            if paragraph != index || preedit_text.is_empty() {
+                return None;
+            }
+            let start = map.to_galley(offset);
+            let len = preedit_text.chars().count();
+            let caret_index = start + cursor.min(len);
+            let start_rect = galley
+                .pos_from_cursor(CCursor::new(start))
+                .translate(origin.to_vec2());
+            let end_rect = galley
+                .pos_from_cursor(CCursor::new(caret_index))
+                .translate(origin.to_vec2());
+            Some((start_rect, end_rect, galley.clone()))
+        });
         if self.find_scroll_pending {
             if let Some(active) = matches.get(self.find_index) {
                 if active.paragraph == index {
@@ -1357,6 +1619,30 @@ impl DesknoteApp {
             origin,
         };
         self.editor.paragraph(ui, &response, &index, laid);
+        if let Some((start_rect, end_rect, restore)) = preedit_geom {
+            let painter = ui.painter().clone();
+            // Hide the editor's caret at the preedit start, then draw it after the
+            // composition text, as the IME expects.
+            let strip = Rect::from_min_max(
+                pos2(start_rect.center().x - 2.0, start_rect.min.y),
+                pos2(start_rect.center().x + 2.0, start_rect.max.y),
+            );
+            painter.rect_filled(strip, CornerRadius::ZERO, Color32::WHITE);
+            painter
+                .with_clip_rect(strip)
+                .galley(origin, restore, ui.visuals().text_color());
+            let to_global = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            ui.output_mut(|output| {
+                if let Some(ime) = &mut output.ime {
+                    ime.cursor_rect = to_global * end_rect;
+                }
+            });
+            let since = ui.input(|input| input.time) - self.ime_activity;
+            paint_text_cursor(ui, &painter, end_rect, since);
+        }
         let media_hit_rects: Vec<Rect> = atom_rects.iter().map(|(rect, _, _)| *rect).collect();
         if response.secondary_clicked() && self.popup.is_none() {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -2630,6 +2916,110 @@ impl DesknoteApp {
             }
         }
         let focused = self.editor.has_focus(ui.ctx());
+        let window_focused = ui.ctx().input(|input| input.focused);
+        if self.window_focused && !window_focused && self.ime.is_some() {
+            self.commit_ime_on_click();
+        }
+        self.window_focused = window_focused;
+        let mut ime_events: Vec<Event> = Vec::new();
+        let mut pointer_pressed = false;
+        ui.ctx().input_mut(|input| {
+            pointer_pressed = input.pointer.primary_pressed();
+            if focused {
+                input.events.retain(|event| match event {
+                    Event::Ime(egui::ImeEvent::Preedit { .. })
+                    | Event::Ime(egui::ImeEvent::Commit(_))
+                    | Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => {
+                        ime_events.push(event.clone());
+                        false
+                    }
+                    _ => true,
+                });
+            }
+        });
+        if focused {
+            for event in ime_events {
+                match event {
+                    Event::Ime(egui::ImeEvent::Preedit {
+                        text,
+                        active_range_chars,
+                    }) => {
+                        if text.is_empty() {
+                            self.ime = None;
+                        } else {
+                            self.ime_activity = ui.ctx().input(|input| input.time);
+                            self.ime_ignore_commit = false;
+                            let len = text.chars().count();
+                            let had_range = self
+                                .ime
+                                .as_ref()
+                                .is_some_and(|state| state.had_range)
+                                || active_range_chars.is_some();
+                            let cursor = match &active_range_chars {
+                                Some(range) => range.end.min(len),
+                                // egui-winit maps (0, 0) to None on Windows, so once an IME
+                                // has been reporting ranges a missing range means position 0.
+                                None if cfg!(target_os = "windows")
+                                    && self
+                                        .ime
+                                        .as_ref()
+                                        .is_some_and(|state| state.had_range) =>
+                                {
+                                    0
+                                }
+                                None => len,
+                            };
+                            let active = active_range_chars.as_ref().and_then(|range| {
+                                let start = range.start.min(len);
+                                let end = range.end.min(len);
+                                (start < end).then_some((start, end))
+                            });
+                            match &mut self.ime {
+                                Some(state) => {
+                                    state.text = text;
+                                    state.cursor = cursor;
+                                    state.active = active;
+                                    state.had_range = had_range;
+                                }
+                                None => {
+                                    self.ime = Some(ImeState {
+                                        text,
+                                        cursor,
+                                        active,
+                                        had_range,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Event::Ime(egui::ImeEvent::Commit(text)) => {
+                        if self.ime_ignore_commit {
+                            self.ime_ignore_commit = false;
+                        } else if !text.is_empty() && text != "\n" && text != "\r" {
+                            let selection = self
+                                .editor
+                                .selection()
+                                .cloned()
+                                .unwrap_or_else(|| self.doc.caret_at_start());
+                            self.insert_committed_text(&selection, &text);
+                        }
+                        self.ime = None;
+                    }
+                    Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                        before_chars,
+                        after_chars,
+                    }) => {
+                        self.delete_surrounding(before_chars, after_chars);
+                    }
+                    _ => {}
+                }
+            }
+            if pointer_pressed {
+                self.commit_ime_on_click();
+            }
+        } else if self.ime.is_some() {
+            self.commit_ime_on_click();
+        }
         if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
             self.copy_selection_now(ui, true);
         }
@@ -2667,6 +3057,19 @@ impl DesknoteApp {
                 shift: true,
                 ..Default::default()
             };
+            if self.ime.is_some() {
+                if input.consume_key(Modifiers::default(), Key::Escape) {
+                    self.cancel_ime();
+                    return;
+                }
+                if input.consume_key(Modifiers::COMMAND, Key::Z)
+                    || input.consume_key(Modifiers::COMMAND, Key::Y)
+                    || input.consume_key(shift, Key::Z)
+                {
+                    self.cancel_ime();
+                    return;
+                }
+            }
             // 更具体的组合键先匹配，否则 Ctrl+Shift+O 会被 Ctrl+O 吃掉
             if input.consume_key(shift, Key::O) {
                 actions.push(Action::OpenOverview);
@@ -2861,6 +3264,14 @@ impl DesknoteApp {
                     });
                 }
             });
+        if self.ime_interrupt {
+            ui.output_mut(|output| {
+                if let Some(ime) = &mut output.ime {
+                    ime.should_interrupt_composition = true;
+                }
+            });
+            self.ime_interrupt = false;
+        }
 
         if self.find_open {
             self.refresh_find();
@@ -3034,6 +3445,9 @@ impl DesknoteApp {
             }
         }
 
+        if self.ime.is_some() && !actions.is_empty() {
+            self.commit_ime_on_click();
+        }
         if self.changed {
             self.changed = false;
             self.recompute_dirty();
@@ -3593,6 +4007,31 @@ fn atom_format(font_size: f32, line_height: f32) -> TextFormat {
     format
 }
 
+fn push_preedit_atoms(
+    job: &mut ParagraphJob,
+    text: &str,
+    active: Option<(usize, usize)>,
+    base: TextFormat,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let (a, b) = active
+        .map(|(start, end)| (start.min(len), end.min(len).max(start.min(len))))
+        .unwrap_or((0, 0));
+    for (start, end, is_active) in [(0, a, false), (a, b, true), (b, len, false)] {
+        if start >= end {
+            continue;
+        }
+        let segment: String = chars[start..end].iter().collect();
+        let mut format = base.clone();
+        format.underline = Stroke::new(if is_active { 2.0 } else { 1.5 }, ui::ACCENT);
+        if is_active {
+            format.background = ui::alpha(ui::ACCENT, 58);
+        }
+        job.atom(&segment, 0, format);
+    }
+}
+
 fn atom_units(ui: &Ui, width: f32, font_size: f32) -> usize {
     let m_width = ui.fonts_mut(|fonts| {
         fonts
@@ -3791,4 +4230,30 @@ fn ensure_html_extension(mut path: PathBuf) -> PathBuf {
         path.set_file_name(name);
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preedit_atoms_split_active_range() {
+        let mut job = ParagraphJob::new(LayoutJob::default());
+        let base = text_format(Marks::default(), Color32::BLACK, 16.0, 25.0);
+        push_preedit_atoms(&mut job, "ni'hao", Some((2, 4)), base);
+        let job = job.layout_job();
+        assert_eq!(job.text, "ni'hao");
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[1].format.background, ui::alpha(ui::ACCENT, 58));
+        assert_eq!(job.sections[0].format.background, Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn preedit_atoms_without_active_range_stay_one_run() {
+        let mut job = ParagraphJob::new(LayoutJob::default());
+        let base = text_format(Marks::default(), Color32::BLACK, 16.0, 25.0);
+        push_preedit_atoms(&mut job, "shi", None, base);
+        assert_eq!(job.layout_job().text, "shi");
+        assert_eq!(job.layout_job().sections.len(), 1);
+    }
 }
