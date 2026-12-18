@@ -393,6 +393,7 @@ pub struct DesknoteApp {
     find_index: usize,
     find_focus_pending: bool,
     find_scroll_pending: bool,
+    select_all_keep_scroll: bool,
     collapsed: bool,
     expanded_size: Option<egui::Vec2>,
     expanded_maximized: bool,
@@ -472,6 +473,7 @@ impl DesknoteApp {
             find_index: 0,
             find_focus_pending: false,
             find_scroll_pending: false,
+            select_all_keep_scroll: false,
             collapsed: false,
             expanded_size: None,
             expanded_maximized: false,
@@ -2656,6 +2658,7 @@ impl DesknoteApp {
             anchor: self.doc.caret_at_start().anchor,
             focus: self.doc.end_position(),
         });
+        self.select_all_keep_scroll = true;
     }
 
     fn paste_history_entry(&mut self, entry: &crate::history::HistoryEntry) {
@@ -4198,6 +4201,8 @@ impl DesknoteApp {
                     actions.push(Action::Redo);
                 } else if input.consume_key(Modifiers::COMMAND, Key::Z) {
                     actions.push(Action::Undo);
+                } else if input.consume_key(Modifiers::COMMAND, Key::A) {
+                    actions.push(Action::SelectAll);
                 }
             }
         });
@@ -4422,6 +4427,11 @@ impl DesknoteApp {
                                 Sense::click_and_drag(),
                             )
                         });
+                        if self.select_all_keep_scroll {
+                            self.select_all_keep_scroll = false;
+                            // egui_richedit 全选后会把末尾光标滚进视口；用当前视口覆盖该滚动目标，保持原位
+                            ui.scroll_to_rect(ui.clip_rect(), None);
+                        }
                         (background, additive_overlay)
                     });
                 let scroll_offset = scroll_out.state.unclamped_offset();
@@ -6427,6 +6437,41 @@ mod tests {
         app.commit_title();
         assert_eq!(app.title, "新名字");
         assert!(!app.dirty);
+    }
+
+    #[test]
+    fn overriding_scroll_target_keeps_viewport_position() {
+        let ctx = egui::Context::default();
+        let mut offset = 0.0;
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut area = ScrollArea::vertical();
+                if frame == 0 {
+                    area = area.vertical_scroll_offset(300.0);
+                }
+                let out = area.show(ui, |ui| {
+                    for line in 0..200 {
+                        ui.label(format!("row {line}"));
+                    }
+                    if frame == 1 {
+                        // 模拟 egui_richedit 把文末光标滚进视口后，再用当前视口覆盖滚动目标
+                        let far_below = Rect::from_min_size(
+                            ui.min_rect().min + egui::vec2(0.0, 5000.0),
+                            egui::vec2(10.0, 10.0),
+                        );
+                        ui.scroll_to_rect(far_below, None);
+                        ui.scroll_to_rect(ui.clip_rect(), None);
+                    }
+                });
+                offset = out.state.unclamped_offset().y;
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(offset, 300.0);
     }
 
     #[test]
