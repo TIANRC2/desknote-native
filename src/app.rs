@@ -552,6 +552,7 @@ impl DesknoteApp {
                 self.pending.insert(token, 0.0);
             }
             self.restore_after_doc_change();
+            self.editor.select(Selection::caret(self.doc.end_position()));
             self.changed = true;
         }
     }
@@ -6518,6 +6519,32 @@ mod tests {
         assert_eq!(
             app.selected_media.iter().copied().collect::<Vec<_>>(),
             vec![(0, 1), (0, 2)]
+        );
+    }
+
+    #[test]
+    fn auto_add_moves_caret_after_added_content() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html("<p>旧内容</p>");
+        app.editor.select(Selection::caret(Position::new(0, 1)));
+        app.apply_auto_add(
+            1,
+            crate::autoadd::AutoContent::Text("新内容".to_string()),
+        );
+        assert_eq!(
+            app.editor.selection().map(|sel| sel.focus.clone()),
+            Some(Position::new(1, 3))
+        );
+        app.apply_auto_add(
+            2,
+            crate::autoadd::AutoContent::Image(
+                "attachment://0123456789abcdef".to_string(),
+            ),
+        );
+        assert_eq!(
+            app.editor.selection().map(|sel| sel.focus.clone()),
+            Some(Position::new(2, 1))
         );
     }
 
