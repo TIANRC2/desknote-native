@@ -98,13 +98,22 @@ const AUTOSTART_VALUE: &str = "Desknote Native";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn autostart_enabled() -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args(["query", RUN_KEY, "/v", AUTOSTART_VALUE])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    // 直接读注册表，避免起 reg.exe 子进程卡住设置面板的打开。
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("Desknote Native"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    status.0 == 0
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
