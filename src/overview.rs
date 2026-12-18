@@ -323,7 +323,7 @@ impl Overview {
                         screen,
                         Icon::Folder,
                         "还没有设置保存位置",
-                        "Desknote 把每篇便笺保存成普通 HTML 文件。选择一个文件夹作为默认保存位置，这里就会列出其中的所有便笺。",
+                        "Desknote Native 把每篇便笺保存成普通 HTML 文件。选择一个文件夹作为默认保存位置，这里就会列出其中的所有便笺。",
                         Some(("选择文件夹…", PillStyle::Filled)),
                         74.0,
                     );

@@ -4717,7 +4717,7 @@ impl NativeApp {
         let mut builder = egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 860.0])
             .with_min_inner_size([640.0, 480.0])
-            .with_title("Desknote")
+            .with_title("Desknote Native")
             .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
         if let Some(icon) = self.icon.clone() {
             builder = builder.with_icon(icon);

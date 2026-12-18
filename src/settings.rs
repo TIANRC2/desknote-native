@@ -94,7 +94,7 @@ pub fn delete_on_paste() -> bool {
         == Some("on")
 }
 
-const AUTOSTART_VALUE: &str = "Desknote";
+const AUTOSTART_VALUE: &str = "Desknote Native";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn autostart_enabled() -> bool {

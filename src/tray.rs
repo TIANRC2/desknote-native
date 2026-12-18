@@ -85,7 +85,7 @@ impl AppTray {
         let icon_handle = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_icon(icon)
-            .with_tooltip("Desknote")
+            .with_tooltip("Desknote Native")
             .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;

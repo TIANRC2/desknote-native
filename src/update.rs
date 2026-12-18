@@ -231,7 +231,7 @@ fn installer_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(base)
         .join("com.desknote.app")
         .join("updates")
-        .join("Desknote-setup.exe"))
+        .join("DesknoteNative-setup.exe"))
 }
 
 fn replace_file(part: &Path, path: &Path) -> Result<(), String> {
@@ -293,7 +293,7 @@ pub fn install() -> Result<(), String> {
     verify_installer_file(&path, &release)?;
     let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
     let expected_dir = std::env::var_os("LOCALAPPDATA")
-        .map(|dir| PathBuf::from(dir).join("Programs").join("Desknote"));
+        .map(|dir| PathBuf::from(dir).join("Programs").join("Desknote Native"));
     let installed = exe
         .parent()
         .zip(expected_dir.as_ref())
@@ -618,7 +618,7 @@ fn http_get(
     mut on_chunk: impl FnMut(&[u8], Option<u64>) -> Result<(), String>,
 ) -> Result<(), String> {
     let (host, port, path) = split_https_url(url)?;
-    let agent = wide(concat!("Desknote/", env!("CARGO_PKG_VERSION")));
+    let agent = wide(concat!("Desknote Native/", env!("CARGO_PKG_VERSION")));
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(agent.as_ptr()),

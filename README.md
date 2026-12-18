@@ -2,11 +2,11 @@
   <img src="assets/icons/icon.png" alt="Desknote icon" width="96" />
 </p>
 
-# Desknote 原生版
+# Desknote Native
 
 面向 Windows 的轻量内容暂存便笺：把说明文字、截图和文件整理在一篇便笺里，选好后一次复制，再投进聊天窗口、工单或 harness。目标窗口只需要一个输入框，不必在里面存草稿。
 
-这个仓库是 Desknote 的 Rust + egui 原生重写版：界面由 egui 直接绘制，不再依赖 WebView2，整个应用是单进程；沿用原版保存的 HTML 便笺、附件缓存与 `settings.json`，已有便笺可以直接打开。
+Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui 直接绘制，不再依赖 WebView2，整个应用是单进程；沿用原版保存的 HTML 便笺、附件缓存与 `settings.json`，已有便笺可以直接打开。
 
 [![版本](https://img.shields.io/badge/version-0.6.0-blue.svg)](Cargo.toml)
 [![平台](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#运行要求)
@@ -23,11 +23,11 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_0.6.0_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote`）或 `Desknote_0.6.0_x64-portable.zip` 便携版。
-2. 打开 Desknote，在设置里按需开启「截图自动添加」「文字自动添加」「文件自动添加」。
+1. 从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_Native_0.6.0_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote Native`）或 `Desknote_Native_0.6.0_x64-portable.zip` 便携版。
+2. 打开 Desknote Native，在设置里按需开启「截图自动添加」「文字自动添加」「文件自动添加」。
 3. 在别的应用里截图或复制内容，会自动进入最近打开的便笺；也可以在编辑区直接输入，或拖入图片、日志、PDF、表格等文件。
 4. 在便笺里复核、整理；框选要发送的内容按 `Ctrl+C`，一次复制文字、图片和附件，再用全局粘贴热键投给当前窗口，或打开剪贴栏选择最近 5 条。
-5. 按 `Ctrl+S` 保存为本地 HTML 便笺；关闭窗口默认后台运行到托盘。也可以从命令行打开指定便笺：`Desknote.exe path\to\note.html`。
+5. 按 `Ctrl+S` 保存为本地 HTML 便笺；关闭窗口默认后台运行到托盘。也可以从命令行打开指定便笺：`DesknoteNative.exe path\to\note.html`。
 
 ## 功能
 
@@ -112,8 +112,8 @@ makensis installer.nsi
 
 产物在 `target\release\bundle\`：
 
-- `Desknote_0.6.0_x64-setup.exe`：NSIS 安装包，安装到 `%LOCALAPPDATA%\Programs\Desknote`，带开始菜单/桌面快捷方式和卸载项。
-- `Desknote_0.6.0_x64-portable.zip`：便携版（`Desknote.exe` + `README.md`）。
+- `Desknote_Native_0.6.0_x64-setup.exe`：NSIS 安装包，安装到 `%LOCALAPPDATA%\Programs\Desknote Native`，可选开始菜单/桌面快捷方式并带卸载项。
+- `Desknote_Native_0.6.0_x64-portable.zip`：便携版（`DesknoteNative.exe` + `README.md`）。
 
 推送 `v*` 标签时，GitHub Actions 会运行测试、构建、生成两个包并发布到 GitHub Release，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
 

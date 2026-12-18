@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod annotate;
 mod app;
 mod attachments;
@@ -24,7 +26,7 @@ fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1040.0, 860.0])
         .with_min_inner_size([640.0, 480.0])
-        .with_title("Desknote")
+        .with_title("Desknote Native")
         .with_visible(false);
     if let Some(icon) = app::window_icon() {
         viewport = viewport.with_icon(icon);
@@ -35,7 +37,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Desknote",
+        "Desknote Native",
         options,
         Box::new(move |cc| Ok(Box::new(app::NativeApp::new(cc, autostart)))),
     )
