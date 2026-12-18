@@ -71,6 +71,7 @@ pub enum Icon {
     Ellipse,
     Arrow,
     File,
+    Clock,
     Refresh,
     Note,
     Download,
@@ -250,6 +251,11 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             line(painter, m(4.0, 14.0), m(14.0, 4.0), color, width);
             polyline(painter, &[(14.0, 4.0), (9.2, 4.0)], &m, color, width);
             polyline(painter, &[(14.0, 4.0), (14.0, 8.8)], &m, color, width);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(m(8.0, 8.0), 5.9 * s, Stroke::new(width, color));
+            line(painter, m(8.0, 4.6), m(8.0, 8.0), color, width);
+            line(painter, m(8.0, 8.0), m(10.4, 9.5), color, width);
         }
         Icon::File => {
             polyline(
@@ -718,6 +724,22 @@ pub fn confirm_modal(
     buttons: &[(&str, PillStyle)],
     dismissible: bool,
 ) -> Option<usize> {
+    let buttons: Vec<(&str, PillStyle, bool)> = buttons
+        .iter()
+        .map(|(label, style)| (*label, *style, true))
+        .collect();
+    confirm_modal_enabled(ctx, id, title, body, &buttons, dismissible)
+}
+
+/// Same confirm dialog, with per-button enabled states.
+pub fn confirm_modal_enabled(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    body: &str,
+    buttons: &[(&str, PillStyle, bool)],
+    dismissible: bool,
+) -> Option<usize> {
     let mut clicked: Option<usize> = None;
     let response = egui::Modal::new(id)
         .backdrop_color(MODAL_SCRIM)
@@ -742,7 +764,7 @@ pub fn confirm_modal(
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(20.0);
-                    for (index, (label, style)) in buttons.iter().enumerate().rev() {
+                    for (index, (label, style, enabled)) in buttons.iter().enumerate().rev() {
                         let w = (text_width(ui, label, FontId::proportional(13.0)) + 30.0).max(64.0);
                         let (rect, _) =
                             ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
@@ -752,7 +774,7 @@ pub fn confirm_modal(
                             rect,
                             label,
                             *style,
-                            true,
+                            *enabled,
                         );
                         if response.clicked() {
                             clicked = Some(index);

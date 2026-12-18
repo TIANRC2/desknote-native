@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -18,6 +19,67 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const REF_PREFIX: &str = "attachment://";
 const LINK_PREFIX: &str = "link-";
+const PROGRESS_STEP: u64 = 8 * 1024 * 1024;
+const FILE_LIMIT: u64 = 1024 * 1024 * 1024;
+const IMAGE_LIMIT: u64 = 50 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct PreparedFile {
+    path: PathBuf,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub reference: bool,
+    is_image: bool,
+    as_file: bool,
+}
+
+#[derive(Debug)]
+pub enum AttachmentEvent {
+    Progress {
+        target: u64,
+        token: String,
+        ratio: f32,
+    },
+    Done {
+        target: u64,
+        token: String,
+        result: Result<crate::document::Media, String>,
+    },
+}
+
+static EVENTS: LazyLock<Mutex<Vec<AttachmentEvent>>> = LazyLock::new(Default::default);
+static CONTEXT: LazyLock<Mutex<Option<eframe::egui::Context>>> = LazyLock::new(Default::default);
+static IMPORTING: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+pub fn set_context(ctx: eframe::egui::Context) {
+    *CONTEXT.lock().unwrap() = Some(ctx);
+}
+
+pub fn take_events() -> Vec<AttachmentEvent> {
+    std::mem::take(&mut *EVENTS.lock().unwrap())
+}
+
+pub fn has_active_imports() -> bool {
+    IMPORTING.load(Ordering::SeqCst) > 0
+}
+
+fn push_event(event: AttachmentEvent) {
+    let context = CONTEXT.lock().unwrap().clone();
+    EVENTS.lock().unwrap().push(event);
+    if let Some(ctx) = context {
+        ctx.request_repaint();
+    }
+}
+
+struct ImportGuard;
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        IMPORTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct AttachmentStore {
     cache_dir: PathBuf,
@@ -283,10 +345,6 @@ fn app_data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("com.desknote.app"))
 }
 
-fn is_image_bytes(bytes: &[u8]) -> bool {
-    image::guess_format(bytes).is_ok()
-}
-
 pub fn mime_of(bytes: &[u8], name: &str) -> String {
     if let Ok(format) = image::guess_format(bytes) {
         return format.to_mime_type().to_string();
@@ -307,26 +365,8 @@ pub fn mime_of(bytes: &[u8], name: &str) -> String {
     }
 }
 
-/// Import a dropped path as either an inline image or a file card.
-pub fn media_from_path(
-    store: &AttachmentStore,
-    path: &std::path::Path,
-) -> Result<crate::document::Media, String> {
-    media_from_path_inner(store, path, false)
-}
-
-pub fn media_from_path_as_file(
-    store: &AttachmentStore,
-    path: &std::path::Path,
-) -> Result<crate::document::Media, String> {
-    media_from_path_inner(store, path, true)
-}
-
-fn media_from_path_inner(
-    store: &AttachmentStore,
-    path: &std::path::Path,
-    allow_large_image_as_file: bool,
-) -> Result<crate::document::Media, String> {
+/// Check a dropped path before showing its placeholder card.
+pub fn prepare_import(path: &Path, as_file: bool) -> Result<PreparedFile, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("只能添加文件".to_string());
@@ -336,53 +376,224 @@ fn media_from_path_inner(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "文件".to_string());
     let mut head = [0u8; 1024];
-    let read = {
-        use std::io::Read;
-        fs::File::open(path)
-            .and_then(|mut file| file.read(&mut head))
-            .unwrap_or(0)
-    };
-    let mime = mime_of(&head[..read], &name);
+    let read = fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..read];
+    let mime = mime_of(head, &name);
     let size = meta.len();
-    if crate::settings::reference_attachments() {
-        let key = store.link_file(path)?;
-        if mime.starts_with("image/") && (size <= 50 * 1024 * 1024 || !allow_large_image_as_file) {
-            return Ok(crate::document::Media::Image {
-                src: format!("{REF_PREFIX}{key}"),
-                alt: String::new(),
-            });
+    let reference = crate::settings::reference_attachments();
+    if !reference {
+        if size > FILE_LIMIT {
+            return Err("单独保存的附件最大 1 GB".to_string());
         }
-        return Ok(crate::document::Media::File {
-            file: key,
-            name,
-            mime,
-            size,
-        });
+        if size > IMAGE_LIMIT && mime.starts_with("image/") && !as_file {
+            return Err("单独保存的图片最大 50 MB".to_string());
+        }
     }
-    if size > 1024 * 1024 * 1024 {
-        return Err("单独保存的附件最大 1 GB".to_string());
-    }
-    if size > 50 * 1024 * 1024 && mime.starts_with("image/") && !allow_large_image_as_file {
-        return Err("单独保存的图片最大 50 MB".to_string());
-    }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let key = store.import_bytes(&bytes)?;
-    if mime.starts_with("image/")
-        && size <= 50 * 1024 * 1024
-        && is_image_bytes(&bytes)
+    Ok(PreparedFile {
+        path: path.to_path_buf(),
+        name,
+        mime,
+        size,
+        reference,
+        is_image: image::guess_format(head).is_ok(),
+        as_file,
+    })
+}
+
+/// Reference mode: register the original path and show it directly.
+pub fn link_media(store: &AttachmentStore, prepared: &PreparedFile) -> Result<crate::document::Media, String> {
+    let key = store.link_file(&prepared.path)?;
+    if prepared.mime.starts_with("image/")
+        && (prepared.size <= IMAGE_LIMIT || !prepared.as_file)
     {
-        Ok(crate::document::Media::Image {
+        return Ok(crate::document::Media::Image {
             src: format!("{REF_PREFIX}{key}"),
             alt: String::new(),
-        })
-    } else {
-        Ok(crate::document::Media::File {
-            file: key,
-            name,
-            mime,
-            size,
-        })
+        });
     }
+    Ok(crate::document::Media::File {
+        file: key,
+        name: prepared.name.clone(),
+        mime: prepared.mime.clone(),
+        size: prepared.size,
+    })
+}
+
+/// Import files into the cache on a background thread, reporting progress per token.
+pub fn spawn_background_imports(
+    target: u64,
+    jobs: Vec<(String, PreparedFile)>,
+    cache_dir: PathBuf,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    IMPORTING.fetch_add(1, Ordering::SeqCst);
+    let guard = ImportGuard;
+    std::thread::spawn(move || {
+        let _guard = guard;
+        for (token, prepared) in jobs {
+            let progress_token = token.clone();
+            let result = import_prepared_streamed(&cache_dir, &prepared, &mut |done, total| {
+                let ratio = if total == 0 {
+                    1.0
+                } else {
+                    (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+                };
+                push_event(AttachmentEvent::Progress {
+                    target,
+                    token: progress_token.clone(),
+                    ratio,
+                });
+            })
+            .map(|key| cached_media(key, &prepared));
+            push_event(AttachmentEvent::Done {
+                target,
+                token,
+                result,
+            });
+        }
+    });
+}
+
+fn cached_media(key: String, prepared: &PreparedFile) -> crate::document::Media {
+    if prepared.is_image && prepared.size <= IMAGE_LIMIT {
+        crate::document::Media::Image {
+            src: format!("{REF_PREFIX}{key}"),
+            alt: String::new(),
+        }
+    } else {
+        crate::document::Media::File {
+            file: key,
+            name: prepared.name.clone(),
+            mime: prepared.mime.clone(),
+            size: prepared.size,
+        }
+    }
+}
+
+// 边读边写临时文件，顺便算出内容哈希；完成后按内容键归档
+fn import_prepared_streamed(
+    cache_dir: &Path,
+    prepared: &PreparedFile,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<String, String> {
+    fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let mut source = fs::File::open(&prepared.path).map_err(|e| e.to_string())?;
+    let total = source
+        .metadata()
+        .map(|meta| meta.len())
+        .unwrap_or(prepared.size);
+    let (temp_path, mut target) = create_temp(cache_dir)?;
+    let written = (|| -> Result<(u64, u64), String> {
+        let mut hash = HASH_SEED;
+        let mut len = 0u64;
+        let mut reported = 0u64;
+        progress(0, total);
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            hash = hash_bytes(hash, &buffer[..read]);
+            target
+                .write_all(&buffer[..read])
+                .map_err(|e| e.to_string())?;
+            len += read as u64;
+            if len - reported >= PROGRESS_STEP || len == total {
+                progress(len, total);
+                reported = len;
+            }
+        }
+        if len != reported {
+            progress(len, total);
+        }
+        Ok((hash, len))
+    })();
+    drop(target);
+    let (hash, len) = match written {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    };
+    match commit_temp(cache_dir, &temp_path, hash, len) {
+        Ok(key) => Ok(key),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(error)
+        }
+    }
+}
+
+fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    for _ in 0..32 {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".import-{id}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("无法创建附件临时文件".to_string())
+}
+
+// 把临时文件按内容键改名归档；同键同内容复用，不同内容换后缀，绝不覆盖
+fn commit_temp(dir: &Path, temp: &Path, hash: u64, len: u64) -> Result<String, String> {
+    let base = format!("{hash:016x}");
+    let mut key = base.clone();
+    let mut suffix = 1;
+    loop {
+        let target = dir.join(&key);
+        if !target.exists() {
+            fs::rename(temp, &target).map_err(|e| e.to_string())?;
+            return Ok(key);
+        }
+        if same_file(&target, temp, len) {
+            let _ = fs::remove_file(temp);
+            return Ok(key);
+        }
+        key = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+}
+
+// 逐块比对，重名的大文件也不会整份读进内存
+fn same_file(a: &Path, b: &Path, len: u64) -> bool {
+    let same_size = fs::metadata(a)
+        .map(|meta| meta.is_file() && meta.len() == len)
+        .unwrap_or(false);
+    if !same_size {
+        return false;
+    }
+    let (Ok(mut a), Ok(mut b)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut left = vec![0u8; 1 << 20];
+    let mut right = vec![0u8; 1 << 20];
+    let mut offset = 0u64;
+    while offset < len {
+        let size = ((len - offset) as usize).min(left.len());
+        if a.read_exact(&mut left[..size]).is_err() || b.read_exact(&mut right[..size]).is_err() {
+            return false;
+        }
+        if left[..size] != right[..size] {
+            return false;
+        }
+        offset += size as u64;
+    }
+    true
 }
 
 /// Copy content-addressed blobs to a new cache directory, then remove them from the old one.
@@ -635,13 +846,16 @@ pub fn is_reference_key(key: &str) -> bool {
     valid_key_text(key) || is_link_key(key)
 }
 
-fn content_hash(bytes: &[u8]) -> String {
-    let mut hash = HASH_SEED;
-    for byte in bytes {
-        hash ^= *byte as u64;
+fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    hash
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    format!("{:016x}", hash_bytes(HASH_SEED, bytes))
 }
 
 pub fn valid_key_text(key: &str) -> bool {
@@ -789,6 +1003,55 @@ mod tests {
         assert_eq!(saved["links"][&key], original.to_string_lossy().as_ref());
         assert_eq!(store.link_file(&original).unwrap(), key);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_import_reports_progress_and_commits_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "desknote-native-stream-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("大文件.bin");
+        let len = PROGRESS_STEP + 1;
+        fs::write(&source, vec![7u8; len as usize]).unwrap();
+        let prepared = PreparedFile {
+            path: source.clone(),
+            name: "大文件.bin".to_string(),
+            mime: "application/octet-stream".to_string(),
+            size: len,
+            reference: false,
+            is_image: false,
+            as_file: false,
+        };
+        let cache = dir.join("cache");
+        let mut reports = Vec::new();
+        let key = import_prepared_streamed(&cache, &prepared, &mut |done, total| {
+            reports.push((done, total));
+        })
+        .unwrap();
+        assert_eq!(reports.first(), Some(&(0, len)));
+        assert!(reports.iter().any(|&(done, total)| done == len && total == len));
+        assert!(reports.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert_eq!(key, content_hash(&vec![7u8; len as usize]));
+        assert!(cache.join(&key).is_file());
+        assert_eq!(
+            fs::read_dir(&cache).unwrap().count(),
+            1,
+            "临时文件应已被归档或清理"
+        );
+        let again = import_prepared_streamed(&cache, &prepared, &mut |_, _| {}).unwrap();
+        assert_eq!(again, key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hash_matches_one_shot() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let split = hash_bytes(HASH_SEED, &bytes[..100]);
+        let joined = hash_bytes(split, &bytes[100..]);
+        assert_eq!(joined, hash_bytes(HASH_SEED, &bytes));
     }
 
     #[test]

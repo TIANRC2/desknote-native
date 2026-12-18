@@ -2,7 +2,6 @@
 //! entries once that clipboard content is pasted somewhere.
 
 use std::collections::hash_map::DefaultHasher;
-use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -27,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYUP,
 };
 
-use crate::attachments::{AttachmentStore, media_from_path_as_file};
+use crate::attachments::{prepare_import, link_media, AttachmentStore};
 use crate::document::Media;
 use crate::settings;
 
@@ -35,7 +34,6 @@ const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
-const FILE_LIMIT: u64 = 1024 * 1024 * 1024;
 const RECORD_LIMIT: usize = 20;
 
 static ENABLED_IMAGE: AtomicBool = AtomicBool::new(true);
@@ -153,6 +151,8 @@ fn poll() {
     };
     let history = take_history();
     let target = LATEST_TARGET.load(Ordering::Relaxed);
+    let mut pending_jobs = Vec::new();
+    let mut assigned_id = None;
     let (content, hash) = match content {
         Content::Image(mut dib) => {
             if !ENABLED_IMAGE.load(Ordering::Relaxed) {
@@ -241,19 +241,33 @@ fn poll() {
             if duplicate(target, hash) {
                 return;
             }
-            let reference = settings::reference_attachments();
+            let prepared: Vec<_> = paths
+                .iter()
+                .filter_map(|path| prepare_import(path, true).ok())
+                .collect();
+            if prepared.is_empty() {
+                return;
+            }
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            assigned_id = Some(id);
             let store = AttachmentStore::load();
             let mut items = Vec::new();
-            for path in &paths {
-                let Ok(meta) = fs::metadata(path) else {
-                    continue;
-                };
-                if !meta.is_file() || (!reference && meta.len() > FILE_LIMIT) {
+            for (index, prepared) in prepared.into_iter().enumerate() {
+                if prepared.reference {
+                    if let Ok(media) = link_media(&store, &prepared) {
+                        items.push(media);
+                    }
                     continue;
                 }
-                if let Ok(media) = media_from_path_as_file(&store, path) {
-                    items.push(media);
-                }
+                // 复制的文件先显示文件名占位；后台导入完成后按 token 回填
+                let token = format!("pending/{id}/{index}");
+                items.push(Media::File {
+                    file: token.clone(),
+                    name: prepared.name.clone(),
+                    mime: prepared.mime.clone(),
+                    size: prepared.size,
+                });
+                pending_jobs.push((token, prepared));
             }
             if items.is_empty() {
                 return;
@@ -261,7 +275,7 @@ fn poll() {
             (AutoContent::Media(items), hash)
         }
     };
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = assigned_id.unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed));
     remember(id, hash, sequence, target);
     EVENTS.lock().unwrap().push(AutoAddEvent::Add {
         target,
@@ -269,6 +283,10 @@ fn poll() {
         content,
     });
     wake();
+    if !pending_jobs.is_empty() {
+        let cache_dir = AttachmentStore::load().cache_dir().to_path_buf();
+        crate::attachments::spawn_background_imports(target, pending_jobs, cache_dir);
+    }
 }
 
 fn take_new_content() -> Option<(Content, u32)> {

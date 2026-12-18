@@ -794,6 +794,35 @@ impl NoteDoc {
         self.paste_fragment(&at, &fragment, !had_selection)
     }
 
+    /// Replace or remove a pending placeholder card by its temporary token.
+    /// Deliberately does not snapshot: undo must not bring back a stale pending token.
+    pub fn complete_media_token(&mut self, token: &str, replacement: Option<Media>) -> bool {
+        let mut found = None;
+        for (paragraph, para) in self.paragraphs.iter().enumerate() {
+            for (offset, cell) in para.cells.iter().enumerate() {
+                if let Cell::Media(Media::File { file, .. }, auto) = cell {
+                    if file == token {
+                        found = Some((paragraph, offset, *auto));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((paragraph, offset, auto)) = found else {
+            return false;
+        };
+        match replacement {
+            Some(media) => self.paragraphs[paragraph].cells[offset] = Cell::Media(media, auto),
+            None => {
+                self.paragraphs[paragraph].cells.remove(offset);
+            }
+        }
+        true
+    }
+
     /// Insert an image/file node at the selection, replacing any selected text.
     pub fn insert_media(
         &mut self,
@@ -1772,5 +1801,36 @@ mod tests {
         assert!(doc.to_html().contains("attachment://fedcba9876543210"));
         assert!(doc.undo());
         assert!(doc.to_html().contains("attachment://0123456789abcdef"));
+    }
+
+    #[test]
+    fn pending_placeholder_backfills_and_removes() {
+        let mut doc = NoteDoc::from_html(
+            "<p><span class=\"note-file\" data-file=\"pending/paste/1/0\" data-name=\"a.txt\">a.txt</span></p>",
+        );
+        let image = Media::Image {
+            src: "attachment://0123456789abcdef".to_string(),
+            alt: String::new(),
+        };
+        assert!(doc.complete_media_token("pending/paste/1/0", Some(image)));
+        assert!(doc.to_html().contains("attachment://0123456789abcdef"));
+        assert!(!doc.to_html().contains("pending/"));
+        assert!(!doc.complete_media_token("pending/paste/1/0", None));
+
+        let mut auto = NoteDoc::from_html(
+            "<p><span class=\"note-file\" data-file=\"pending/9/0\" data-name=\"b.txt\">b.txt</span></p>",
+        );
+        assert!(auto.append_auto_media(
+            9,
+            vec![Media::File {
+                file: "pending/9/1".to_string(),
+                name: "c.txt".to_string(),
+                mime: "text/plain".to_string(),
+                size: 1,
+            }],
+        ));
+        assert!(auto.complete_media_token("pending/9/1", None));
+        assert!(!auto.to_html().contains("pending/9/1"));
+        assert!(auto.to_html().contains("pending/9/0"));
     }
 }

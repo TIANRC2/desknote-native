@@ -19,7 +19,8 @@ use egui_richedit::{Laid, Mark, OffsetMap, ParagraphJob, Position, RichEdit, Sel
 
 use crate::annotate::{Annotation, ShapeKind, Tool};
 use crate::attachments::{
-    media_from_color_image, media_from_path, open_attachment_file, AttachmentStore,
+    link_media, media_from_color_image, open_attachment_file, prepare_import,
+    spawn_background_imports, AttachmentEvent, AttachmentStore,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 use crate::document::{
@@ -38,6 +39,7 @@ const IMAGE_BOX_W: f32 = 200.0;
 const IMAGE_BOX_H: f32 = 128.0;
 const FILE_FONT: f32 = 12.5;
 const FILE_CHIP_H: f32 = 25.0;
+static NEXT_PASTE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 enum PopupKind {
@@ -100,6 +102,13 @@ enum Pending {
     Open,
     Close,
     UpdateInstall,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveWait {
+    Save,
+    Close,
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -405,10 +414,14 @@ pub struct DesknoteApp {
     selected_media: BTreeSet<(usize, usize)>,
     extra_ranges: Vec<(Position<usize>, Position<usize>)>,
     media_anchor: Option<(usize, usize)>,
+    pending: HashMap<String, f32>,
+    pending_failed: bool,
+    save_wait: Option<SaveWait>,
+    ctx: egui::Context,
 }
 
 impl DesknoteApp {
-    fn new_window(_ctx: &egui::Context, initial: Option<PathBuf>, is_root: bool) -> Self {
+    fn new_window(ctx: &egui::Context, initial: Option<PathBuf>, is_root: bool) -> Self {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let doc = NoteDoc::empty();
@@ -481,6 +494,10 @@ impl DesknoteApp {
             selected_media: BTreeSet::new(),
             extra_ranges: Vec::new(),
             media_anchor: None,
+            pending: HashMap::new(),
+            pending_failed: false,
+            save_wait: None,
+            ctx: ctx.clone(),
         };
         if let Some(path) = initial.filter(|path| path.is_file()) {
             app.load_note_path(&path);
@@ -509,6 +526,16 @@ impl DesknoteApp {
     }
 
     pub fn apply_auto_add(&mut self, id: u64, content: crate::autoadd::AutoContent) {
+        let placeholder_tokens: Vec<String> = match &content {
+            crate::autoadd::AutoContent::Media(items) => items
+                .iter()
+                .filter_map(|media| match media {
+                    Media::File { file, .. } if file.starts_with("pending/") => Some(file.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let added = match content {
             crate::autoadd::AutoContent::Text(text) => self.doc.append_auto_text(id, &text),
             crate::autoadd::AutoContent::Image(src) => self.doc.append_auto_image(
@@ -521,9 +548,117 @@ impl DesknoteApp {
             crate::autoadd::AutoContent::Media(items) => self.doc.append_auto_media(id, items),
         };
         if added {
+            for token in placeholder_tokens {
+                self.pending.insert(token, 0.0);
+            }
             self.restore_after_doc_change();
             self.changed = true;
         }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn apply_import_progress(&mut self, token: &str, ratio: f32) {
+        if let Some(progress) = self.pending.get_mut(token) {
+            *progress = ratio.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn apply_import_done(
+        &mut self,
+        token: String,
+        result: Result<Media, String>,
+    ) {
+        let tracked = self.pending.remove(&token).is_some();
+        let changed = match result {
+            Ok(media) => self.doc.complete_media_token(&token, Some(media)),
+            Err(error) => {
+                if tracked {
+                    let message = if token.starts_with("pending/paste/") {
+                        format!("附件导入失败：{error}")
+                    } else {
+                        "有附件保存失败，未加入便笺".to_string()
+                    };
+                    crate::hud::status(&message);
+                    self.message = Some(message);
+                }
+                if tracked && self.save_wait.is_some() {
+                    self.pending_failed = true;
+                }
+                self.doc.complete_media_token(&token, None)
+            }
+        };
+        if changed {
+            self.restore_after_doc_change();
+        }
+        if tracked || changed {
+            self.changed = true;
+        }
+        if self.pending.is_empty() {
+            self.finish_pending_save();
+        }
+    }
+
+    fn request_save(&mut self, intent: SaveWait) {
+        if self.pending.is_empty() {
+            self.perform_save(intent);
+            return;
+        }
+        if self.save_wait.is_none() {
+            self.pending_failed = false;
+            if intent == SaveWait::Save {
+                self.message = Some("附件保存中，完成后会保存".to_string());
+            }
+        }
+        let merged = match (self.save_wait, intent) {
+            (Some(SaveWait::Quit), _) | (_, SaveWait::Quit) => SaveWait::Quit,
+            (Some(SaveWait::Close), _) | (_, SaveWait::Close) => SaveWait::Close,
+            _ => SaveWait::Save,
+        };
+        self.save_wait = Some(merged);
+    }
+
+    fn perform_save(&mut self, intent: SaveWait) {
+        self.save_wait = None;
+        self.pending_failed = false;
+        match intent {
+            SaveWait::Save => {
+                self.save_note();
+            }
+            SaveWait::Close => {
+                self.confirm = None;
+                let ctx = self.ctx.clone();
+                if self.save_note() {
+                    self.finish_close(&ctx);
+                }
+            }
+            SaveWait::Quit => {
+                self.confirm = None;
+                if self.save_note() {
+                    self.force_close = true;
+                    self.dirty = false;
+                    self.quit_outcome = Some(QuitOutcome::Done);
+                } else {
+                    self.quit_outcome = Some(QuitOutcome::Cancel);
+                }
+            }
+        }
+    }
+
+    fn finish_pending_save(&mut self) {
+        if !self.pending.is_empty() {
+            return;
+        }
+        let Some(intent) = self.save_wait.take() else {
+            return;
+        };
+        if self.pending_failed {
+            self.pending_failed = false;
+            return;
+        }
+        self.perform_save(intent);
     }
 
     fn clear_multi_selection(&mut self) {
@@ -710,7 +845,9 @@ impl DesknoteApp {
     }
 
     fn recompute_dirty(&mut self) {
-        self.dirty = self.doc.to_html() != self.saved_html || self.title != self.saved_title;
+        self.dirty = self.doc.to_html() != self.saved_html
+            || self.title != self.saved_title
+            || self.has_pending();
     }
 
     fn refresh_find(&mut self) {
@@ -938,7 +1075,7 @@ impl DesknoteApp {
             }
             self.title = display.to_string();
             self.saved_title = self.title.clone();
-            self.dirty = self.doc.to_html() != self.saved_html;
+            self.recompute_dirty();
         } else {
             self.title = display.to_string();
             self.dirty = true;
@@ -1179,6 +1316,9 @@ impl DesknoteApp {
         self.saved_title = self.title.clone();
         self.dirty = false;
         self.message = None;
+        self.pending.clear();
+        self.pending_failed = false;
+        self.save_wait = None;
         self.clear_multi_selection();
         self.editor.document_replaced();
         self.editor.select(self.doc.caret_at_start());
@@ -1216,6 +1356,9 @@ impl DesknoteApp {
                 self.saved_title = self.title.clone();
                 self.dirty = false;
                 self.message = None;
+                self.pending.clear();
+                self.pending_failed = false;
+                self.save_wait = None;
                 if let Err(error) = self.store.sync_note(path, &self.saved_html.clone()) {
                     self.message = Some(format!("附件索引更新失败：{error}"));
                 }
@@ -1228,6 +1371,10 @@ impl DesknoteApp {
     }
 
     fn save_note(&mut self) -> bool {
+        if self.has_pending() {
+            self.request_save(SaveWait::Save);
+            return false;
+        }
         let content = self.doc.to_html();
         let target = if let Some(path) = &self.path {
             let desired_name = safe_note_name(&self.title);
@@ -1347,15 +1494,46 @@ impl DesknoteApp {
                 Err(error) => self.message = Some(format!("粘贴图片失败：{error}")),
             }
         }
-        for file in dropped {
+        let mut jobs = Vec::new();
+        let seq = NEXT_PASTE.fetch_add(1, Ordering::Relaxed);
+        for (index, file) in dropped.into_iter().enumerate() {
             let path = file.path().to_path_buf();
             if !path.is_file() {
                 continue;
             }
-            match media_from_path(&self.store, &path) {
-                Ok(media) => changed |= self.insert_media(media),
-                Err(error) => self.message = Some(format!("导入文件失败：{error}")),
+            let prepared = match prepare_import(&path, false) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.message = Some(format!("导入文件失败：{error}"));
+                    continue;
+                }
+            };
+            if prepared.reference {
+                match link_media(&self.store, &prepared) {
+                    Ok(media) => changed |= self.insert_media(media),
+                    Err(error) => self.message = Some(format!("导入文件失败：{error}")),
+                }
+                continue;
             }
+            let token = format!("pending/paste/{seq}/{index}");
+            let placeholder = Media::File {
+                file: token.clone(),
+                name: prepared.name.clone(),
+                mime: prepared.mime.clone(),
+                size: prepared.size,
+            };
+            if self.insert_media(placeholder) {
+                self.pending.insert(token.clone(), 0.0);
+                jobs.push((token, prepared));
+                changed = true;
+            }
+        }
+        if !jobs.is_empty() {
+            spawn_background_imports(
+                self.instance_id,
+                jobs,
+                self.store.cache_dir().to_path_buf(),
+            );
         }
         changed
     }
@@ -2158,9 +2336,13 @@ impl DesknoteApp {
                             self.open_viewer_for(src, index, offset);
                         }
                     }
-                    Media::File { .. } => {
-                        self.clear_multi_selection();
-                        self.open_media_file(&media);
+                    Media::File { file, .. } => {
+                        if self.pending.contains_key(file) {
+                            self.message = Some("附件还在保存，请稍候".to_string());
+                        } else {
+                            self.clear_multi_selection();
+                            self.open_media_file(&media);
+                        }
                     }
                 }
             }
@@ -2254,7 +2436,8 @@ impl DesknoteApp {
                     );
                 }
             }
-            Media::File { name, .. } => {
+            Media::File { file, name, .. } => {
+                let progress = self.pending.get(file).copied();
                 let chip = Rect::from_min_size(
                     pos2(rect.min.x + 3.0 * scale, rect.center().y - FILE_CHIP_H * scale / 2.0),
                     egui::vec2(
@@ -2263,6 +2446,18 @@ impl DesknoteApp {
                     ),
                 );
                 painter.rect_filled(chip, CornerRadius::same(6), Color32::from_rgb(241, 242, 245));
+                if let Some(ratio) = progress {
+                    let fill = (chip.width() * ratio.clamp(0.0, 1.0)).max(0.0);
+                    if fill > 0.0 {
+                        painter
+                            .with_clip_rect(Rect::from_min_size(chip.min, egui::vec2(fill, chip.height())))
+                            .rect_filled(
+                                chip,
+                                CornerRadius::same(6),
+                                ui::alpha(ui::ACCENT, 41),
+                            );
+                    }
+                }
                 painter.rect_stroke(
                     chip,
                     CornerRadius::same(6),
@@ -2274,12 +2469,19 @@ impl DesknoteApp {
                     painter,
                     icon_center,
                     13.0 * scale,
-                    Icon::File,
+                    if progress.is_some() { Icon::Clock } else { Icon::File },
                     ui::alpha(ui::INK, 115),
                     1.3,
                 );
                 let text_x = chip.min.x + 28.0 * scale;
-                let max_width = (chip.max.x - 9.0 * scale - text_x).max(8.0);
+                let percent = progress.map(|ratio| format!("{}%", (ratio.clamp(0.0, 1.0) * 100.0).round() as i32));
+                let percent_w = percent
+                    .as_ref()
+                    .map(|label| {
+                        ui::text_width(ui, label, FontId::proportional(11.0 * scale)) + 6.0 * scale
+                    })
+                    .unwrap_or(0.0);
+                let max_width = (chip.max.x - 9.0 * scale - percent_w - text_x).max(8.0);
                 let galley = fit_text(
                     painter,
                     name,
@@ -2289,6 +2491,15 @@ impl DesknoteApp {
                 );
                 let y = chip.center().y - galley.size().y / 2.0;
                 painter.galley(pos2(text_x, y), galley, ui::INK);
+                if let Some(label) = percent {
+                    painter.text(
+                        pos2(chip.max.x - 8.0 * scale, chip.center().y),
+                        Align2::RIGHT_CENTER,
+                        label,
+                        FontId::proportional(11.0 * scale),
+                        ui::ACCENT,
+                    );
+                }
                 if selected {
                     painter.rect_stroke(
                         chip.expand(3.5),
@@ -2307,6 +2518,19 @@ impl DesknoteApp {
         }
     }
 
+    fn selection_has_pending(
+        &self,
+        ranges: &[(Position<usize>, Position<usize>)],
+        media: &BTreeSet<(usize, usize)>,
+    ) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        self.doc
+            .multi_content(ranges, media)
+            .is_some_and(|(html, _)| html.contains("data-file=\"pending/"))
+    }
+
     fn copy_selection_now(&mut self, _ui: &Ui, register_delete: bool) -> bool {
         let ranges = self.selection_ranges();
         let media = self.selected_media.clone();
@@ -2316,6 +2540,12 @@ impl DesknoteApp {
         let Some((html, text)) = self.doc.multi_content(&ranges, &media) else {
             return false;
         };
+        if html.contains("data-file=\"pending/") {
+            let error = "附件保存中，请稍后再复制";
+            self.message = Some(error.to_string());
+            crate::hud::status(error);
+            return false;
+        }
         match crate::clipboard::write_selection(&text, &html) {
             Ok(true) => {
                 if register_delete {
@@ -2342,6 +2572,12 @@ impl DesknoteApp {
         let ranges = self.selection_ranges();
         let media = self.selected_media.clone();
         if ranges.is_empty() && media.is_empty() {
+            return;
+        }
+        if self.selection_has_pending(&ranges, &media) {
+            let error = "附件保存中，剪切已取消";
+            self.message = Some(error.to_string());
+            crate::hud::status(error);
             return;
         }
         if !self.copy_selection_now(ui, false) {
@@ -2417,7 +2653,7 @@ impl DesknoteApp {
                 }
             }
             Action::Save => {
-                self.save_note();
+                self.request_save(SaveWait::Save);
             }
             Action::Undo => {
                 if self.undo_or_redo(false) {
@@ -3067,39 +3303,52 @@ impl DesknoteApp {
         }
         if pick_cache {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                let current = self.store.cache_dir().to_path_buf();
-                let target = dir.clone();
-                match crate::attachments::migrate_cache_dir(&current, &target) {
-                    Ok(_) => {
-                        let value = dir.to_string_lossy().into_owned();
-                        match settings::set("desknote.cacheDir", Some(&value)) {
-                            Ok(()) => {
-                                self.store = AttachmentStore::load();
-                                self.settings_cache_dir = value;
-                                self.settings_cache_status = Some("缓存已迁移到新位置".to_string());
-                                self.settings_error = None;
+                if crate::attachments::has_active_imports() {
+                    self.settings_error = Some("有文件正在导入，稍后再切换缓存目录".to_string());
+                } else {
+                    let current = self.store.cache_dir().to_path_buf();
+                    let target = dir.clone();
+                    match crate::attachments::migrate_cache_dir(&current, &target) {
+                        Ok(_) => {
+                            let value = dir.to_string_lossy().into_owned();
+                            match settings::set("desknote.cacheDir", Some(&value)) {
+                                Ok(()) => {
+                                    self.store = AttachmentStore::load();
+                                    self.settings_cache_dir = value;
+                                    self.settings_cache_status =
+                                        Some("缓存已迁移到新位置".to_string());
+                                    self.settings_error = None;
+                                }
+                                Err(error) => {
+                                    self.settings_error = Some(format!("保存失败：{error}"))
+                                }
                             }
-                            Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(format!("迁移缓存失败：{error}"))
                         }
                     }
-                    Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
                 }
             }
         }
         if reset_cache {
-            let current = self.store.cache_dir().to_path_buf();
-            let target = settings::default_cache_dir();
-            match crate::attachments::migrate_cache_dir(&current, &target) {
-                Ok(_) => match settings::set("desknote.cacheDir", None) {
-                    Ok(()) => {
-                        self.store = AttachmentStore::load();
-                        self.settings_cache_dir.clear();
-                        self.settings_cache_status = Some("已恢复默认缓存位置".to_string());
-                        self.settings_error = None;
-                    }
-                    Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
-                },
-                Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
+            if crate::attachments::has_active_imports() {
+                self.settings_error = Some("有文件正在导入，稍后再切换缓存目录".to_string());
+            } else {
+                let current = self.store.cache_dir().to_path_buf();
+                let target = settings::default_cache_dir();
+                match crate::attachments::migrate_cache_dir(&current, &target) {
+                    Ok(_) => match settings::set("desknote.cacheDir", None) {
+                        Ok(()) => {
+                            self.store = AttachmentStore::load();
+                            self.settings_cache_dir.clear();
+                            self.settings_cache_status = Some("已恢复默认缓存位置".to_string());
+                            self.settings_error = None;
+                        }
+                        Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                    },
+                    Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
+                }
             }
         }
         if cleanup {
@@ -3132,6 +3381,10 @@ impl DesknoteApp {
 
     fn finish_close(&mut self, ctx: &egui::Context) {
         self.dirty = false;
+        self.pending.clear();
+        self.pending_failed = false;
+        self.save_wait = None;
+        self.confirm = None;
         if self.hide_on_close() {
             self.doc = NoteDoc::from_html(&self.saved_html.clone());
             self.editor.document_replaced();
@@ -3194,68 +3447,106 @@ impl DesknoteApp {
             }
             Pending::Close | Pending::UpdateInstall => {
                 let updating = pending == Pending::UpdateInstall;
-                let body = if updating {
+                let has_pending = self.has_pending();
+                let saving_pending = self.save_wait.is_some();
+                let closing = matches!(
+                    self.save_wait,
+                    Some(SaveWait::Close | SaveWait::Quit)
+                );
+                let title = if closing || saving_pending {
+                    "正在保存"
+                } else if has_pending {
+                    "附件还在保存"
+                } else {
+                    "内容尚未保存"
+                };
+                let body = if closing && saving_pending {
+                    if updating {
+                        "附件保存中，完成后会保存并更新。"
+                    } else {
+                        "附件保存中，完成后会保存并关闭。"
+                    }
+                } else if has_pending {
+                    if updating {
+                        "附件还在保存，确认后会等附件写完再保存并更新。"
+                    } else {
+                        "附件还在保存，确认后会等附件写完再保存并关闭。"
+                    }
+                } else if closing {
+                    "正在保存…"
+                } else if updating {
                     "更新会重启应用，未保存的内容会丢失。要先保存吗？"
                 } else {
                     "便笺里还有未保存的内容，要先保存吗？"
                 };
-                let choice = if updating {
-                    ui::confirm_modal(
-                        &ctx,
-                        Id::unique(("unsaved-confirm", self.instance_id)),
-                        "内容尚未保存",
-                        body,
-                        &[
-                            ("取消", PillStyle::Glass),
-                            ("不保存并更新", PillStyle::Destructive),
-                            ("保存并更新", PillStyle::Filled),
-                        ],
-                        false,
-                    )
+                let discard_label = if updating {
+                    "不保存并更新"
                 } else {
-                    ui::confirm_modal(
-                        &ctx,
-                        Id::unique(("unsaved-confirm", self.instance_id)),
-                        "内容尚未保存",
-                        body,
-                        &[
-                            ("取消", PillStyle::Glass),
-                            ("不保存", PillStyle::Destructive),
-                            ("保存并关闭", PillStyle::Filled),
-                        ],
-                        false,
-                    )
+                    "不保存"
                 };
+                let save_label = if closing {
+                    "保存中…"
+                } else if has_pending {
+                    if updating {
+                        "后台保存并更新"
+                    } else {
+                        "后台保存并关闭"
+                    }
+                } else if updating {
+                    "保存并更新"
+                } else {
+                    "保存并关闭"
+                };
+                let buttons = [
+                    ("取消", PillStyle::Glass, true),
+                    (
+                        discard_label,
+                        PillStyle::Destructive,
+                        !(closing || saving_pending),
+                    ),
+                    (save_label, PillStyle::Filled, !closing),
+                ];
+                let choice = ui::confirm_modal_enabled(
+                    &ctx,
+                    Id::unique(("unsaved-confirm", self.instance_id)),
+                    title,
+                    body,
+                    &buttons,
+                    false,
+                );
                 if let Some(index) = choice {
-                    self.confirm = None;
-                    if self.quit_requested {
-                        match index {
-                            1 => {
+                    match index {
+                        0 => {
+                            self.confirm = None;
+                            self.save_wait = None;
+                            self.pending_failed = false;
+                            if self.quit_requested {
+                                self.quit_outcome = Some(QuitOutcome::Cancel);
+                            }
+                        }
+                        1 => {
+                            self.confirm = None;
+                            self.save_wait = None;
+                            self.pending_failed = false;
+                            self.pending.clear();
+                            if self.quit_requested {
                                 self.force_close = true;
                                 self.dirty = false;
                                 self.quit_outcome = Some(QuitOutcome::Done);
+                            } else {
+                                let ctx = ctx.clone();
+                                self.finish_close(&ctx);
                             }
-                            2 => {
-                                if self.save_note() {
-                                    self.force_close = true;
-                                    self.dirty = false;
-                                    self.quit_outcome = Some(QuitOutcome::Done);
-                                } else {
-                                    self.quit_outcome = Some(QuitOutcome::Cancel);
-                                }
-                            }
-                            _ => self.quit_outcome = Some(QuitOutcome::Cancel),
                         }
-                    } else {
-                        match index {
-                            1 => self.finish_close(&ctx),
-                            2 => {
-                                if self.save_note() {
-                                    self.finish_close(&ctx);
-                                }
-                            }
-                            _ => {}
+                        2 => {
+                            let intent = if self.quit_requested {
+                                SaveWait::Quit
+                            } else {
+                                SaveWait::Close
+                            };
+                            self.request_save(intent);
                         }
+                        _ => {}
                     }
                 }
             }
@@ -3599,7 +3890,7 @@ impl DesknoteApp {
     fn ui_window(&mut self, ui: &mut Ui) {
         let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
         if close_requested {
-            if self.dirty && !self.force_close {
+            if (self.dirty || self.has_pending()) && !self.force_close {
                 ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
                 self.viewer = None;
                 self.confirm = Some(Pending::Close);
@@ -4323,6 +4614,7 @@ impl NativeApp {
         let ctx = &cc.egui_ctx;
         crate::instance::set_context(ctx.clone());
         crate::deletepaste::set_context(ctx.clone());
+        crate::attachments::set_context(ctx.clone());
         crate::hud::start(ctx);
         update::start(ctx.clone());
         let mut visuals = egui::Visuals::light();
@@ -4510,7 +4802,9 @@ impl NativeApp {
                 continue;
             };
             let is_root = self.windows[index].2.is_root;
-            if self.windows[index].2.dirty && !self.windows[index].2.force_close {
+            if (self.windows[index].2.dirty || self.windows[index].2.has_pending())
+                && !self.windows[index].2.force_close
+            {
                 let viewport = self.windows[index].0;
                 let window = &mut self.windows[index].2;
                 window.quit_requested = true;
@@ -4655,6 +4949,37 @@ impl NativeApp {
         }
     }
 
+    fn process_attachment_events(&mut self) {
+        let events = crate::attachments::take_events();
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            let target = match &event {
+                AttachmentEvent::Progress { target, .. } => *target,
+                AttachmentEvent::Done { target, .. } => *target,
+            };
+            let index = self
+                .windows
+                .iter()
+                .position(|(_, _, window)| window.instance_id() == target)
+                .or_else(|| (!self.windows.is_empty()).then_some(0));
+            let Some(index) = index else {
+                continue;
+            };
+            match event {
+                AttachmentEvent::Progress { token, ratio, .. } => {
+                    self.windows[index]
+                        .2
+                        .apply_import_progress(&token, ratio);
+                }
+                AttachmentEvent::Done { token, result, .. } => {
+                    self.windows[index].2.apply_import_done(token, result);
+                }
+            }
+        }
+    }
+
     fn process_auto_add(&mut self, ctx: &egui::Context) {
         let events = crate::autoadd::take_events();
         if events.is_empty() {
@@ -4763,6 +5088,7 @@ impl eframe::App for NativeApp {
         self.process_tray(ctx);
         self.process_hotkeys(ctx);
         self.process_auto_add(ctx);
+        self.process_attachment_events();
         crate::hud::schedule(ctx);
         for message in crate::instance::take_messages() {
             let mut opened = false;
