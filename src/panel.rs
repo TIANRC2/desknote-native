@@ -1,19 +1,25 @@
 //! Clipboard history panel window (Ctrl+Alt+Shift+B), a deferred egui viewport
 //! that can appear independently of the main window.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Painter, Rect,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportId,
 };
-use windows::Win32::Foundation::POINT;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, SM_CXSCREEN, SM_CYSCREEN,
+    FindWindowExW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, GUITHREADINFO, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WM_MOUSEACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::history;
@@ -30,6 +36,9 @@ pub enum PanelAction {
 
 static ACTIONS: LazyLock<Mutex<Vec<PanelAction>>> = LazyLock::new(Default::default);
 static POSITION: LazyLock<Mutex<(i32, i32)>> = LazyLock::new(|| Mutex::new((0, 0)));
+static NO_ACTIVATE_HWND: AtomicIsize = AtomicIsize::new(0);
+// 手动拖动：记录按下时的鼠标屏幕坐标和窗口左上角（物理像素）
+static DRAG: LazyLock<Mutex<Option<(i32, i32, i32, i32)>>> = LazyLock::new(Default::default);
 
 pub fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("clipboard-panel")
@@ -145,6 +154,7 @@ fn anchor_position(thread: u32) -> Option<(i32, i32)> {
 
 /// Deferred viewport UI callback; runs on the panel viewport's own passes.
 pub fn deferred_ui(ui: &mut Ui) {
+    ensure_no_activate();
     if let Some(rect) = ui.ctx().input(|input| input.viewport().outer_rect) {
         *POSITION.lock().unwrap() = (rect.left().round() as i32, rect.top().round() as i32);
     }
@@ -152,6 +162,98 @@ pub fn deferred_ui(ui: &mut Ui) {
         ACTIONS.lock().unwrap().push(action);
         ui.ctx().request_repaint();
     }
+}
+
+// egui/winit 的窗口点击或拖动时默认会激活并抢走前台焦点；改成不可激活浮层，
+// 点击、拖动和 StartDrag 都不再让其他应用的输入框失焦（同原版剪贴板面板）。
+fn ensure_no_activate() {
+    let cached = HWND(NO_ACTIVATE_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+    if !cached.0.is_null() && unsafe { IsWindow(Some(cached)) }.as_bool() {
+        return;
+    }
+    // 按标题找本进程的面板窗口；winit 不暴露 HWND，同名窗口可能属于别的剪贴板工具
+    let mut after = HWND::default();
+    let hwnd = loop {
+        let Ok(candidate) =
+            (unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), w!("剪贴板")) })
+        else {
+            return;
+        };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(candidate, Some(&mut pid)) };
+        if pid == std::process::id() {
+            break candidate;
+        }
+        after = candidate;
+    };
+    NO_ACTIVATE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (style & !(WS_EX_APPWINDOW.0 as isize))
+            | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let _ = SetWindowSubclass(hwnd, Some(no_activate), 1, 0);
+    }
+}
+
+// 鼠标点击只落到面板上，不激活窗口、不把键盘焦点从原来的应用抢走
+unsafe extern "system" fn no_activate(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn panel_hwnd() -> Option<HWND> {
+    let hwnd = HWND(NO_ACTIVATE_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+    (!hwnd.0.is_null()).then_some(hwnd)
+}
+
+// egui 的 StartDrag 要求窗口有焦点，不可激活面板永远不满足；直接自己移动窗口
+fn drag_start() {
+    let Some(hwnd) = panel_hwnd() else {
+        return;
+    };
+    let mut cursor = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+        let _ = GetWindowRect(hwnd, &mut rect);
+    }
+    *DRAG.lock().unwrap() = Some((cursor.x, cursor.y, rect.left, rect.top));
+}
+
+fn drag_move(scale: f32) {
+    let Some((sx, sy, left, top)) = *DRAG.lock().unwrap() else {
+        return;
+    };
+    let Some(hwnd) = panel_hwnd() else {
+        return;
+    };
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
+    }
+    let (x, y) = (left + cursor.x - sx, top + cursor.y - sy);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    *POSITION.lock().unwrap() = ((x as f32 / scale).round() as i32, (y as f32 / scale).round() as i32);
 }
 
 fn draw(ui: &mut Ui) -> Option<PanelAction> {
@@ -328,7 +430,13 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
         Sense::click_and_drag(),
     );
     if drag.drag_started() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        drag_start();
+    }
+    if drag.dragged() {
+        drag_move(ui.ctx().pixels_per_point());
+    }
+    if drag.drag_stopped() {
+        *DRAG.lock().unwrap() = None;
     }
     if drag.hovered() {
         ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grab);
