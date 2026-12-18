@@ -138,6 +138,13 @@ pub fn save_dir() -> Option<PathBuf> {
     (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
+pub fn theme_mode() -> Option<String> {
+    load()
+        .get("desknote.theme")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

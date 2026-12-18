@@ -981,12 +981,12 @@ impl DesknoteApp {
         painter.rect_filled(
             rect,
             CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(11, 99, 246, 20),
+            ui::alpha(ui::accent(), 24),
         );
         painter.rect_stroke(
             rect,
             CornerRadius::same(2),
-            Stroke::new(1.0, ui::ACCENT),
+            Stroke::new(1.0, ui::accent()),
             StrokeKind::Inside,
         );
     }
@@ -1891,7 +1891,7 @@ impl DesknoteApp {
                         painter.rect_stroke(
                             input_rect,
                             CornerRadius::same(6),
-                            Stroke::new(1.5, ui::ACCENT),
+                            Stroke::new(1.5, ui::accent()),
                             StrokeKind::Inside,
                         );
                         let response = ui.put(
@@ -2182,9 +2182,9 @@ impl DesknoteApp {
                     }
                     let mut format = text_format(marks, ink, text_size, line_height);
                     match highlight {
-                        1 => format.background = Color32::from_rgb(255, 235, 150),
-                        2 => format.background = Color32::from_rgb(255, 190, 80),
-                        _ if extra => format.background = ui::alpha(ui::ACCENT, 56),
+                        1 => format.background = ui::find_match(),
+                        2 => format.background = ui::find_active(),
+                        _ if extra => format.background = ui::alpha(ui::accent(), 56),
                         _ => {}
                     }
                     job.text(&run, format);
@@ -2230,9 +2230,8 @@ impl DesknoteApp {
         );
         let origin = rect.min + egui::vec2(pad, 0.0);
         let last_paragraph = index + 1 >= self.doc.paragraph_count();
-        let mark_size = text_size * 0.62;
-        let mark_font = FontId::new(mark_size, FontFamily::Monospace);
-        let mark_color = ui::alpha(ui::INK3, 140);
+        let mark_size = text_size * 0.72;
+        let mark_color = ui::alpha(ui::ink2(), 190);
         let injected_newlines: BTreeSet<usize> = forced_breaks
             .iter()
             .map(|&offset| map.to_galley(offset))
@@ -2254,13 +2253,18 @@ impl DesknoteApp {
                 ),
                 None => (row.pos.x, row.pos.y + row.size.y * 0.8),
             };
-            ui.painter().text(
-                origin + vec2(end_x + mark_size * 0.18, baseline + mark_size * 0.14),
-                Align2::LEFT_BOTTOM,
-                "↵",
-                mark_font.clone(),
-                mark_color,
-            );
+            // 直接画折返箭头，不依赖字体里的 U+21B5 字形，粗细和大小在所有主题下一致。
+            let stroke = Stroke::new((text_size * 0.095).max(1.5), mark_color);
+            let x0 = origin.x + end_x + mark_size * 0.28;
+            let top = origin.y + baseline - mark_size * 0.62;
+            let w = mark_size * 0.55;
+            let h = mark_size * 0.78;
+            let join_y = top + h * 0.62;
+            let painter = ui.painter();
+            painter.line_segment([pos2(x0 + w, top), pos2(x0 + w, join_y)], stroke);
+            painter.line_segment([pos2(x0 + w, join_y), pos2(x0, join_y)], stroke);
+            painter.line_segment([pos2(x0 + w * 0.34, join_y - h * 0.24), pos2(x0, join_y)], stroke);
+            painter.line_segment([pos2(x0 + w * 0.34, join_y + h * 0.24), pos2(x0, join_y)], stroke);
         }
         let preedit_geom = preedit_target.and_then(|(paragraph, offset, cursor, _)| {
             if paragraph != index || preedit_text.is_empty() {
@@ -2334,7 +2338,7 @@ impl DesknoteApp {
                 pos2(start_rect.center().x - 2.0, start_rect.min.y),
                 pos2(start_rect.center().x + 2.0, start_rect.max.y),
             );
-            painter.rect_filled(strip, CornerRadius::ZERO, Color32::WHITE);
+            painter.rect_filled(strip, CornerRadius::ZERO, ui::canvas());
             painter
                 .with_clip_rect(strip)
                 .galley(origin, restore, ui.visuals().text_color());
@@ -2440,12 +2444,12 @@ impl DesknoteApp {
         match media {
             Media::Image { src, alt } => {
                 let box_rect = rect.shrink2(egui::vec2(4.0 * scale, 4.0 * scale));
-                let background = Color32::from_rgb(244, 244, 246);
+                let background = ui::card();
                 painter.rect_filled(box_rect, CornerRadius::same(6), background);
                 painter.rect_stroke(
                     box_rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, Color32::from_black_alpha(18)),
+                    Stroke::new(1.0, ui::alpha(ui::ink(), 18)),
                     StrokeKind::Inside,
                 );
                 if let Some(texture) = self.image_texture(&ctx, src) {
@@ -2472,26 +2476,26 @@ impl DesknoteApp {
                         Align2::CENTER_CENTER,
                         label,
                         FontId::proportional(14.0),
-                        Color32::from_gray(100),
+                        ui::ink3(),
                     );
                 }
                 if selected {
                     painter.rect_stroke(
                         box_rect.expand(5.0 * scale),
                         CornerRadius::same(10),
-                        Stroke::new(3.0 * scale, ui::alpha(ui::ACCENT, 33)),
+                        Stroke::new(3.0 * scale, ui::alpha(ui::accent(), 33)),
                         StrokeKind::Middle,
                     );
                     painter.rect_stroke(
                         box_rect,
                         CornerRadius::same(6),
-                        Stroke::new(2.0, ui::ACCENT),
+                        Stroke::new(2.0, ui::accent()),
                         StrokeKind::Outside,
                     );
                     painter.rect_filled(
                         box_rect,
                         CornerRadius::same(6),
-                        ui::alpha(ui::ACCENT, 30),
+                        ui::alpha(ui::accent(), 30),
                     );
                 }
             }
@@ -2504,7 +2508,7 @@ impl DesknoteApp {
                         FILE_CHIP_H * scale,
                     ),
                 );
-                painter.rect_filled(chip, CornerRadius::same(6), Color32::from_rgb(241, 242, 245));
+                painter.rect_filled(chip, CornerRadius::same(6), ui::card());
                 if let Some(ratio) = progress {
                     let fill = (chip.width() * ratio.clamp(0.0, 1.0)).max(0.0);
                     if fill > 0.0 {
@@ -2513,14 +2517,14 @@ impl DesknoteApp {
                             .rect_filled(
                                 chip,
                                 CornerRadius::same(6),
-                                ui::alpha(ui::ACCENT, 41),
+                                ui::alpha(ui::accent(), 41),
                             );
                     }
                 }
                 painter.rect_stroke(
                     chip,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, Color32::from_black_alpha(18)),
+                    Stroke::new(1.0, ui::alpha(ui::ink(), 18)),
                     StrokeKind::Inside,
                 );
                 let icon_center = pos2(chip.min.x + 17.0 * scale, chip.center().y);
@@ -2529,7 +2533,7 @@ impl DesknoteApp {
                     icon_center,
                     15.0 * scale,
                     if progress.is_some() { Icon::Clock } else { Icon::File },
-                    ui::alpha(ui::INK, 140),
+                    ui::alpha(ui::ink(), 140),
                     1.8,
                 );
                 let text_x = chip.min.x + 30.0 * scale;
@@ -2546,30 +2550,30 @@ impl DesknoteApp {
                     name,
                     max_width,
                     FontId::new(FILE_FONT * scale, FontFamily::Proportional),
-                    ui::INK,
+                    ui::ink(),
                 );
                 let y = chip.center().y - galley.size().y / 2.0;
-                painter.galley(pos2(text_x, y), galley, ui::INK);
+                painter.galley(pos2(text_x, y), galley, ui::ink());
                 if let Some(label) = percent {
                     painter.text(
                         pos2(chip.max.x - 8.0 * scale, chip.center().y),
                         Align2::RIGHT_CENTER,
                         label,
                         FontId::proportional(12.0 * scale),
-                        ui::ACCENT,
+                        ui::accent(),
                     );
                 }
                 if selected {
                     painter.rect_stroke(
                         chip.expand(3.5),
                         CornerRadius::same(9),
-                        Stroke::new(3.0, ui::alpha(ui::ACCENT, 33)),
+                        Stroke::new(3.0, ui::alpha(ui::accent(), 33)),
                         StrokeKind::Middle,
                     );
                     painter.rect_stroke(
                         chip,
                         CornerRadius::same(6),
-                        Stroke::new(2.0, ui::ACCENT),
+                        Stroke::new(2.0, ui::accent()),
                         StrokeKind::Outside,
                     );
                 }
@@ -2860,9 +2864,9 @@ impl DesknoteApp {
         ];
         let mut changed_auto = false;
         let frame = egui::Frame::new()
-            .fill(ui::SURFACE)
+            .fill(ui::surface())
             .corner_radius(ui::radius(20.0))
-            .stroke(Stroke::new(1.0, ui::HAIR))
+            .stroke(Stroke::new(1.0, ui::hair()))
             .inner_margin(egui::Margin::ZERO)
             .shadow(egui::Shadow {
                 offset: [0, 20],
@@ -2875,7 +2879,7 @@ impl DesknoteApp {
                 egui::Modal::default_area(Id::unique(("settings-area", self.instance_id)))
                     .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0)),
             )
-            .backdrop_color(ui::MODAL_SCRIM)
+            .backdrop_color(ui::modal_scrim())
             .frame(frame)
             .show(&ctx, |ui| {
                 ui.set_width(width);
@@ -2886,7 +2890,7 @@ impl DesknoteApp {
                 painter.rect_filled(
                     Rect::from_center_size(handle_rect.center(), egui::vec2(36.0, 5.0)),
                     CornerRadius::same(3),
-                    Color32::from_rgb(0xcf, 0xd1, 0xd6),
+                    ui::handle(),
                 );
                 let (header_rect, _) =
                     ui.allocate_exact_size(egui::vec2(width, 42.0), Sense::hover());
@@ -2895,7 +2899,7 @@ impl DesknoteApp {
                     Align2::CENTER_CENTER,
                     "设置",
                     FontId::new(17.0, FontFamily::Name("bold".into())),
-                    ui::INK,
+                    ui::ink(),
                 );
                 let close_rect = Rect::from_min_size(
                     pos2(header_rect.max.x - 10.0 - 32.0, header_rect.center().y - 16.0),
@@ -2927,6 +2931,36 @@ impl DesknoteApp {
                                 let content_w = width - 44.0;
                                 ui.set_width(content_w);
 
+                                ui.add_space(6.0);
+                                settings_title(ui, content_w, "外观");
+                                let row = settings_row(ui, content_w, 46.0, true, "主题", None);
+                                let seg_rect = Rect::from_min_size(
+                                    pos2(row.max.x - 204.0, row.center().y - 14.0),
+                                    egui::vec2(204.0, 28.0),
+                                );
+                                let selected = match crate::theme::mode() {
+                                    crate::theme::Mode::System => 0,
+                                    crate::theme::Mode::Light => 1,
+                                    crate::theme::Mode::Dark => 2,
+                                };
+                                if let Some(choice) = ui::segmented(
+                                    ui,
+                                    Id::unique(("set-theme-mode", self.instance_id)),
+                                    seg_rect,
+                                    &["跟随系统", "浅色", "深色"],
+                                    selected,
+                                ) {
+                                    let (mode, value) = match choice {
+                                        0 => (crate::theme::Mode::System, "system"),
+                                        1 => (crate::theme::Mode::Light, "light"),
+                                        _ => (crate::theme::Mode::Dark, "dark"),
+                                    };
+                                    crate::theme::set_mode(&ctx, mode);
+                                    if let Err(error) = settings::set("desknote.theme", Some(value)) {
+                                        self.settings_error = Some(format!("保存失败：{error}"));
+                                    }
+                                }
+
                                 // 快捷键
                                 ui.add_space(6.0);
                                 settings_title(ui, content_w, "快捷键");
@@ -2943,17 +2977,17 @@ impl DesknoteApp {
                                     );
                                     let p = ui.painter().clone();
                                     if recording == Some(index) {
-                                        p.rect_filled(field, ui::radius(8.0), Color32::WHITE);
+                                        p.rect_filled(field, ui::radius(8.0), ui::field());
                                         p.rect_stroke(
                                             field.expand(2.5),
                                             ui::radius(10.0),
-                                            Stroke::new(2.0, ui::alpha(ui::ACCENT, 60)),
+                                            Stroke::new(2.0, ui::alpha(ui::accent(), 60)),
                                             StrokeKind::Middle,
                                         );
                                         p.rect_stroke(
                                             field,
                                             ui::radius(8.0),
-                                            Stroke::new(1.0, ui::ACCENT),
+                                            Stroke::new(1.0, ui::accent()),
                                             StrokeKind::Inside,
                                         );
                                         p.text(
@@ -2961,14 +2995,14 @@ impl DesknoteApp {
                                             Align2::CENTER_CENTER,
                                             "按下快捷键…",
                                             FontId::proportional(12.5),
-                                            ui::ACCENT,
+                                            ui::accent(),
                                         );
                                     } else {
-                                        p.rect_filled(field, ui::radius(8.0), Color32::WHITE);
+                                        p.rect_filled(field, ui::radius(8.0), ui::field());
                                         p.rect_stroke(
                                             field,
                                             ui::radius(8.0),
-                                            Stroke::new(1.0, ui::HAIR),
+                                            Stroke::new(1.0, ui::hair()),
                                             StrokeKind::Inside,
                                         );
                                         ui::paint_keycaps(
@@ -3308,7 +3342,7 @@ impl DesknoteApp {
                                         Align2::RIGHT_CENTER,
                                         env!("CARGO_PKG_VERSION"),
                                         FontId::proportional(14.0),
-                                        ui::INK2,
+                                        ui::ink2(),
                                     );
                                     if let Some(error) = &update_state.error {
                                         settings_error(ui, content_w, error);
@@ -3328,7 +3362,7 @@ impl DesknoteApp {
                                         Align2::RIGHT_CENTER,
                                         env!("CARGO_PKG_VERSION"),
                                         FontId::proportional(14.0),
-                                        ui::INK2,
+                                        ui::ink2(),
                                     );
                                 }
                                 ui.add_space(28.0);
@@ -3828,7 +3862,7 @@ impl DesknoteApp {
                 pos2(slot.min.x, slot.center().y - 13.0),
                 egui::vec2(title_w.min(220.0), 26.0),
             );
-            painter.rect_filled(input_rect, CornerRadius::same(6), ui::alpha(ui::INK, 15));
+            painter.rect_filled(input_rect, CornerRadius::same(6), ui::alpha(ui::ink(), 15));
             let response = ui.put(
                 input_rect,
                 TextEdit::singleline(&mut self.title_draft)
@@ -3836,7 +3870,7 @@ impl DesknoteApp {
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(6, 3))
                     .font(bold_font.clone())
-                    .text_color(ui::INK)
+                    .text_color(ui::ink())
                     .desired_width(input_rect.width()),
             );
             if self.title_focus_pending {
@@ -3873,7 +3907,7 @@ impl DesknoteApp {
                 &self.title,
                 (title_w - 8.0).max(8.0),
                 bold_font,
-                ui::INK,
+                ui::ink(),
             );
             let (title_y, sub_y) = if subtitle.is_some() {
                 (slot.center().y - 6.5, slot.center().y + 9.0)
@@ -3883,7 +3917,7 @@ impl DesknoteApp {
             painter.galley(
                 pos2(slot.min.x + 4.0, title_y - galley.size().y / 2.0),
                 galley,
-                ui::INK,
+                ui::ink(),
             );
             if let Some(sub) = subtitle {
                 painter.text(
@@ -3891,7 +3925,7 @@ impl DesknoteApp {
                     Align2::LEFT_CENTER,
                     sub,
                     FontId::proportional(12.0),
-                    ui::INK2,
+                    ui::ink2(),
                 );
             }
         }
@@ -4264,14 +4298,14 @@ impl DesknoteApp {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
-        let ink = ui::INK;
+        let ink = ui::ink();
         let matches = if self.find_open {
             self.find_matches.clone()
         } else {
             Vec::new()
         };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::WHITE))
+            .frame(egui::Frame::new().fill(ui::canvas()))
             .show(ui, |ui| {
                 self.layout.clear();
                 let scroll_out = ScrollArea::vertical()
@@ -4513,10 +4547,10 @@ impl DesknoteApp {
                 .interactable(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(252, 252, 252, 235))
+                        .fill(ui::glass(235))
                         .corner_radius(CornerRadius::same(13))
                         .inner_margin(egui::Margin::symmetric(11, 5))
-                        .stroke(Stroke::new(1.0, ui::alpha(ui::INK, 18)))
+                        .stroke(Stroke::new(1.0, ui::alpha(ui::ink(), 18)))
                         .shadow(egui::Shadow {
                             offset: [0, 2],
                             blur: 8,
@@ -4528,7 +4562,7 @@ impl DesknoteApp {
                                 egui::Label::new(
                                     RichText::new(&selection_label)
                                         .size(12.5)
-                                        .color(Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
+                                        .color(ui::ink2()),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
@@ -4764,19 +4798,13 @@ impl NativeApp {
         crate::attachments::set_context(ctx.clone());
         crate::hud::start(ctx);
         update::start(ctx.clone());
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = Color32::WHITE;
-        visuals.window_fill = Color32::WHITE;
-        visuals.override_text_color = Some(ui::INK);
-        visuals.selection.bg_fill = ui::alpha(ui::ACCENT, 56);
-        visuals.selection.stroke = Stroke::new(1.0, ui::ACCENT);
-        visuals.widgets.noninteractive.bg_fill = Color32::WHITE;
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(245, 245, 247);
-        ctx.set_visuals(visuals);
-        let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        ctx.set_style_of(egui::Theme::Light, style);
+        crate::theme::init(ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut style = (*ctx.style_of(theme)).clone();
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            ctx.set_style_of(theme, style);
+        }
 
         let initial = std::env::args_os()
             .skip(1)
@@ -5244,6 +5272,7 @@ impl NativeApp {
 
 impl eframe::App for NativeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::theme::sync(ctx);
         self.ensure_tray(ctx);
         if self.hide_on_start {
             self.hide_on_start = false;
@@ -5320,6 +5349,7 @@ impl eframe::App for NativeApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::theme::sync(&ctx);
         self.ensure_tray(&ctx);
         let mut spawn = usize::from(self.pending_tray_spawn);
         self.pending_tray_spawn = false;
@@ -5444,7 +5474,7 @@ fn settings_title(ui: &mut Ui, width: f32, text: &str) {
         Align2::LEFT_CENTER,
         text,
         FontId::new(13.0, FontFamily::Name("bold".into())),
-        ui::INK2,
+        ui::ink2(),
     );
 }
 
@@ -5464,7 +5494,7 @@ fn settings_row(
                 pos2(rect.min.x, rect.min.y + 0.5),
                 pos2(rect.max.x, rect.min.y + 0.5),
             ],
-            Stroke::new(1.0, ui::HAIR),
+            Stroke::new(1.0, ui::hair()),
         );
     }
     if let Some(hint) = hint {
@@ -5473,14 +5503,14 @@ fn settings_row(
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(14.0),
-            ui::INK,
+            ui::ink(),
         );
         painter.text(
             pos2(rect.min.x, rect.center().y + 9.0),
             Align2::LEFT_CENTER,
             hint,
             FontId::proportional(12.0),
-            ui::INK3,
+            ui::ink3(),
         );
     } else {
         painter.text(
@@ -5488,7 +5518,7 @@ fn settings_row(
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(14.0),
-            ui::INK,
+            ui::ink(),
         );
     }
     rect
@@ -5501,7 +5531,7 @@ fn settings_note(ui: &mut Ui, width: f32, text: &str) {
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(ui::INK2)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(ui::ink2())).wrap());
         },
     );
 }
@@ -5517,7 +5547,7 @@ fn settings_error(ui: &mut Ui, width: f32, text: &str) {
                 egui::Label::new(
                     RichText::new(text)
                         .size(12.5)
-                        .color(Color32::from_rgb(0xc0, 0x39, 0x2b)),
+                        .color(ui::danger_text()),
                 )
                 .wrap(),
             );
@@ -5534,7 +5564,7 @@ fn settings_path(ui: &mut Ui, width: f32, label: &str, path: &str) {
         Align2::LEFT_CENTER,
         label,
         FontId::new(12.0, FontFamily::Name("bold".into())),
-        ui::INK2,
+        ui::ink2(),
     );
     let label_w = ui::text_width(ui, label, FontId::new(12.0, FontFamily::Name("bold".into())));
     let max_w = (width - label_w - 6.0).max(20.0);
@@ -5543,12 +5573,12 @@ fn settings_path(ui: &mut Ui, width: f32, label: &str, path: &str) {
         path,
         max_w,
         FontId::proportional(12.0),
-        ui::INK3,
+        ui::ink3(),
     );
     painter.galley(
         pos2(rect.min.x + label_w + 6.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        ui::INK3,
+        ui::ink3(),
     );
 }
 
@@ -5596,9 +5626,9 @@ fn push_preedit_atoms(
         }
         let segment: String = chars[start..end].iter().collect();
         let mut format = base.clone();
-        format.underline = Stroke::new(if is_active { 2.0 } else { 1.5 }, ui::ACCENT);
+        format.underline = Stroke::new(if is_active { 2.0 } else { 1.5 }, ui::accent());
         if is_active {
-            format.background = ui::alpha(ui::ACCENT, 58);
+            format.background = ui::alpha(ui::accent(), 58);
         }
         job.atom(&segment, 0, format);
     }
@@ -5863,7 +5893,7 @@ fn draw_viewer_tool_button(
     );
     let active = viewer.tool == tool;
     if active {
-        painter.rect_filled(rect, ui::radius(14.0), ui::ACCENT);
+        painter.rect_filled(rect, ui::radius(14.0), ui::accent());
     } else if response.hovered() {
         painter.rect_filled(rect, ui::radius(14.0), Color32::from_white_alpha(16));
     }
@@ -5959,7 +5989,7 @@ fn draw_viewer_thickness_button(
     let active = viewer.stroke_level == index;
     let hovered = response.hovered();
     if active {
-        painter.rect_filled(rect, ui::radius(10.0), ui::ACCENT);
+        painter.rect_filled(rect, ui::radius(10.0), ui::accent());
     } else if hovered {
         painter.rect_filled(rect, ui::radius(10.0), Color32::from_white_alpha(16));
     }
@@ -6493,7 +6523,7 @@ mod tests {
         let job = job.layout_job();
         assert_eq!(job.text, "ni'hao");
         assert_eq!(job.sections.len(), 3);
-        assert_eq!(job.sections[1].format.background, ui::alpha(ui::ACCENT, 58));
+        assert_eq!(job.sections[1].format.background, ui::alpha(ui::accent(), 58));
         assert_eq!(job.sections[0].format.background, Color32::TRANSPARENT);
     }
 

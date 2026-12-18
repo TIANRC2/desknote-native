@@ -111,13 +111,13 @@ impl Overview {
         let cx = screen.center().x;
         let mut y = screen.min.y + 76.0 + top_pad;
         let icon_rect = Rect::from_center_size(pos2(cx, y + 34.0), vec2(68.0, 68.0));
-        painter.rect_filled(icon_rect, CornerRadius::same(20), Color32::from_rgb(0xf3, 0xf4, 0xf7));
+        painter.rect_filled(icon_rect, CornerRadius::same(20), ui::card());
         ui::paint_icon(
             &painter,
             icon_rect.center(),
             30.0,
             icon,
-            Color32::from_rgb(0x6e, 0x6f, 0x78),
+            ui::ink3(),
             1.9,
         );
         y += 68.0 + 20.0;
@@ -126,7 +126,7 @@ impl Overview {
             Align2::CENTER_CENTER,
             title,
             FontId::new(17.0, FontFamily::Name("bold".into())),
-            ui::INK,
+            ui::ink(),
         );
         y += 22.0 + 8.0;
         let mut job = LayoutJob::default();
@@ -135,12 +135,12 @@ impl Overview {
             ..Default::default()
         };
         job.halign = Align::Center;
-        let mut format = TextFormat::simple(FontId::proportional(13.5), ui::INK2);
+        let mut format = TextFormat::simple(FontId::proportional(13.5), ui::ink2());
         format.line_height = Some(13.5 * 1.7);
         job.append(body, 0.0, format);
         let galley = painter.layout_job(job);
         let height = galley.size().y;
-        painter.galley(pos2(cx - galley.size().x / 2.0, y), galley, ui::INK2);
+        painter.galley(pos2(cx - galley.size().x / 2.0, y), galley, ui::ink2());
         y += height + 22.0;
         if let Some((label, style)) = action {
             let w = (ui::text_width(ui, label, FontId::proportional(14.0)) + 30.0).max(68.0);
@@ -161,13 +161,13 @@ impl Overview {
         let w = (text_w + 15.0 + 7.0 + 24.0).min(460.0);
         let cx = screen.center().x;
         let rect = Rect::from_min_size(pos2(cx - w / 2.0, y + 14.0), vec2(w, 30.0));
-        painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0xf5, 0xf6, 0xf8));
+        painter.rect_filled(rect, CornerRadius::same(8), ui::card());
         ui::paint_icon(
             painter,
             pos2(rect.min.x + 11.0 + 7.5, rect.center().y),
             15.0,
             Icon::Folder,
-            ui::INK2,
+            ui::ink2(),
             1.8,
         );
         let galley = fit_text(
@@ -175,12 +175,12 @@ impl Overview {
             path,
             (rect.width() - 11.0 - 15.0 - 7.0 - 11.0).max(20.0),
             font,
-            ui::INK2,
+            ui::ink2(),
         );
         painter.galley(
             pos2(rect.min.x + 11.0 + 15.0 + 7.0, rect.center().y - galley.size().y / 2.0),
             galley,
-            ui::INK2,
+            ui::ink2(),
         );
     }
 
@@ -300,7 +300,7 @@ impl Overview {
         let searching = !needle.is_empty();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::WHITE))
+            .frame(egui::Frame::new().fill(ui::canvas()))
             .show(ui, |ui| {
                 let painter = ui.painter().clone();
                 if let Some(error) = self.error.clone() {
@@ -431,9 +431,9 @@ impl Overview {
                                     let when_w = ui::text_width(&*ui, &when, FontId::proportional(11.5));
                                     let title_max = (head_rect.max.x - 2.0 - title_x - when_w - 8.0).max(20.0);
                                     let title_color = if hovered || menu_open {
-                                        ui::ACCENT
+                                        ui::accent()
                                     } else {
-                                        ui::INK
+                                        ui::ink()
                                     };
                                     let title_galley = fit_text(
                                         &painter,
@@ -453,7 +453,7 @@ impl Overview {
                                             Align2::RIGHT_CENTER,
                                             &when,
                                             FontId::proportional(11.5),
-                                            ui::INK3,
+                                            ui::ink3(),
                                         );
                                     }
 
@@ -471,35 +471,35 @@ impl Overview {
                                             [0, 10],
                                             24,
                                             0,
-                                            Color32::from_rgba_unmultiplied(23, 34, 64, 34),
+                                            ui::hover_shadow(),
                                         );
                                     }
-                                    painter.rect_filled(visual, CornerRadius::same(10), Color32::WHITE);
+                                    painter.rect_filled(visual, CornerRadius::same(10), ui::surface());
                                     if selected {
                                         painter.rect_stroke(
                                             card_rect.expand(4.0),
                                             CornerRadius::same(14),
-                                            Stroke::new(6.0, ui::alpha(ui::ACCENT, 31)),
+                                            Stroke::new(6.0, ui::alpha(ui::accent(), 31)),
                                             StrokeKind::Middle,
                                         );
                                         painter.rect_stroke(
                                             visual,
                                             CornerRadius::same(10),
-                                            Stroke::new(2.0, ui::ACCENT),
+                                            Stroke::new(2.0, ui::accent()),
                                             StrokeKind::Outside,
                                         );
                                     } else if hovered && !menu_open && !self.selecting {
                                         painter.rect_stroke(
                                             visual,
                                             CornerRadius::same(10),
-                                            Stroke::new(1.0, ui::alpha(ui::ACCENT, 87)),
+                                            Stroke::new(1.0, ui::alpha(ui::accent(), 87)),
                                             StrokeKind::Outside,
                                         );
                                     } else {
                                         painter.rect_stroke(
                                             visual,
                                             CornerRadius::same(10),
-                                            Stroke::new(1.0, ui::HAIR),
+                                            Stroke::new(1.0, ui::hair()),
                                             StrokeKind::Outside,
                                         );
                                     }
@@ -522,13 +522,13 @@ impl Overview {
                                     };
                                     let mut format = TextFormat::simple(
                                         FontId::proportional(12.2),
-                                        if text == "（空便笺）" { ui::INK3 } else { ui::INK },
+                                        if text == "（空便笺）" { ui::ink3() } else { ui::ink() },
                                     );
                                     format.line_height = Some(12.2 * 1.45);
                                     job.append(&text, 0.0, format);
                                     let body = body_painter.layout_job(job);
                                     let body_h = body.size().y;
-                                    body_painter.galley(pos2(inner.min.x, inner_top), body, ui::INK);
+                                    body_painter.galley(pos2(inner.min.x, inner_top), body, ui::ink());
 
                                     if let Some(src) = &first_image {
                                         let img_top = inner_top + body_h + 3.0;
@@ -541,7 +541,7 @@ impl Overview {
                                             painter.rect_filled(
                                                 image_rect,
                                                 CornerRadius::same(6),
-                                                Color32::from_rgb(247, 247, 248),
+                                                ui::card(),
                                             );
                                             if card_rect.intersects(clip) {
                                                 if let Some(texture) =
@@ -574,7 +574,7 @@ impl Overview {
                                             painter.rect_stroke(
                                                 image_rect,
                                                 CornerRadius::same(6),
-                                                Stroke::new(1.0, Color32::from_black_alpha(18)),
+                                                Stroke::new(1.0, ui::alpha(ui::ink(), 18)),
                                                 StrokeKind::Inside,
                                             );
                                         }
@@ -594,7 +594,7 @@ impl Overview {
                                                 pos2(visual.max.x - 1.0, fade_top + fade_h * t1),
                                             ),
                                             CornerRadius::ZERO,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, a),
+                                            ui::alpha(ui::surface(), a),
                                         );
                                     }
 
@@ -609,9 +609,9 @@ impl Overview {
                                                 [0, 1],
                                                 3,
                                                 0,
-                                                ui::alpha(ui::ACCENT, 60),
+                                                ui::alpha(ui::accent(), 60),
                                             );
-                                            painter.circle_filled(center, 9.0, ui::ACCENT);
+                                            painter.circle_filled(center, 9.0, ui::accent());
                                             ui::paint_icon(
                                                 &painter,
                                                 center,
@@ -630,11 +630,11 @@ impl Overview {
                                                 0,
                                                 Color32::from_black_alpha(26),
                                             );
-                                            painter.circle_filled(center, 9.0, Color32::WHITE);
+                                            painter.circle_filled(center, 9.0, ui::surface());
                                             painter.circle_stroke(
                                                 center,
                                                 8.5,
-                                                Stroke::new(1.2, Color32::from_black_alpha(36)),
+                                                Stroke::new(1.2, ui::alpha(ui::ink(), 36)),
                                             );
                                         }
                                     }
@@ -665,7 +665,7 @@ impl Overview {
                                             if delete_response.hovered() {
                                                 Color32::from_rgb(255, 59, 48)
                                             } else {
-                                                ui::INK3
+                                                ui::ink3()
                                             },
                                             1.8,
                                         );
@@ -794,12 +794,12 @@ impl Overview {
                                     painter.rect_filled(
                                         rect,
                                         CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(11, 99, 246, 20),
+                                        ui::alpha(ui::accent(), 24),
                                     );
                                     painter.rect_stroke(
                                         rect,
                                         CornerRadius::same(4),
-                                        Stroke::new(1.0, ui::alpha(ui::ACCENT, 128)),
+                                        Stroke::new(1.0, ui::alpha(ui::accent(), 128)),
                                         StrokeKind::Inside,
                                     );
                                 }
@@ -820,7 +820,7 @@ impl Overview {
                         Align2::RIGHT_BOTTOM,
                         label,
                         FontId::proportional(13.0),
-                        ui::INK2,
+                        ui::ink2(),
                     );
                 }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
@@ -1026,7 +1026,7 @@ impl Overview {
             Align2::CENTER_CENTER,
             "全部便笺",
             FontId::new(16.0, FontFamily::Name("bold".into())),
-            ui::INK,
+            ui::ink(),
         );
 
         let mut right = screen.max.x - 16.0;

@@ -262,7 +262,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
     let mut hide = false;
     let mut clear = false;
     let screen = ui.ctx().content_rect();
-    let bg = Color32::from_rgb(0xf4, 0xf5, 0xf8);
+    let bg = ui::panel_bg();
 
     eframe::egui::CentralPanel::default()
         .frame(eframe::egui::Frame::new().fill(bg))
@@ -275,12 +275,12 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                 painter.rect_filled(
                     icon_rect,
                     CornerRadius::same(14),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                    ui::panel_tile(),
                 );
                 painter.rect_stroke(
                     icon_rect,
                     CornerRadius::same(14),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                    Stroke::new(1.0, ui::panel_tile_stroke()),
                     StrokeKind::Inside,
                 );
                 ui::paint_icon(
@@ -288,7 +288,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     icon_rect.center(),
                     26.0,
                     Icon::Note,
-                    ui::INK3,
+                    ui::ink3(),
                     1.8,
                 );
                 y += 48.0 + 10.0;
@@ -297,7 +297,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     Align2::CENTER_CENTER,
                     "还没有内容",
                     FontId::proportional(14.5),
-                    ui::INK2,
+                    ui::ink2(),
                 );
                 y += 14.0 + 10.0;
                 let line1 = "在便笺里选中文字、图片或文件，按";
@@ -307,7 +307,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     Align2::CENTER_CENTER,
                     line1,
                     FontId::proportional(12.5),
-                    ui::INK3,
+                    ui::ink3(),
                 );
                 y += line_h + 2.0;
                 let copy = crate::hotkeys::copy_hotkey();
@@ -328,7 +328,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     Align2::LEFT_CENTER,
                     tail,
                     FontId::proportional(12.5),
-                    ui::INK3,
+                    ui::ink3(),
                 );
                 return;
             }
@@ -359,7 +359,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                                     &preview,
                                     item_w - 18.0,
                                     text_font.clone(),
-                                    ui::INK,
+                                    ui::ink(),
                                     13.5 * 1.45,
                                     2,
                                 );
@@ -382,26 +382,22 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                                 painter.rect_filled(
                                     rect,
                                     CornerRadius::same(11),
-                                    if hovered {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 225)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 185)
-                                    },
+                                    ui::panel_card_fill(hovered),
                                 );
                                 painter.rect_stroke(
                                     rect,
                                     CornerRadius::same(11),
-                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                                    Stroke::new(1.0, ui::panel_card_stroke()),
                                     StrokeKind::Inside,
                                 );
                                 let text_h = text.size().y;
-                                painter.galley(rect.min + vec2(9.0, 9.0), text, ui::INK);
+                                painter.galley(rect.min + vec2(9.0, 9.0), text, ui::ink());
                                 painter.text(
                                     pos2(rect.min.x + 9.0, rect.min.y + 9.0 + text_h + 2.0),
                                     Align2::LEFT_TOP,
                                     meta,
                                     meta_font.clone(),
-                                    ui::INK3,
+                                    ui::ink3(),
                                 );
                                 if response.hovered() {
                                     ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
@@ -441,7 +437,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
     if drag.hovered() {
         ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grab);
     }
-    let grip_color = if drag.hovered() { ui::INK2 } else { ui::INK3 };
+    let grip_color = if drag.hovered() { ui::ink2() } else { ui::ink3() };
     for (col, row) in [(0.0, 0.0), (4.0, 0.0), (0.0, 5.0), (4.0, 5.0), (0.0, 10.0), (4.0, 10.0)] {
         painter.circle_filled(
             pos2(grip_rect.min.x + 5.0 + col, grip_rect.min.y + 4.0 + row),
@@ -454,7 +450,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
         Align2::LEFT_CENTER,
         "剪贴板",
         FontId::new(15.5, FontFamily::Name("bold".into())),
-        ui::INK,
+        ui::ink(),
     );
     let close_rect = Rect::from_min_size(
         pos2(screen.max.x - 16.0 - 32.0, screen.min.y + 10.0),

@@ -7,15 +7,157 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-pub const INK: Color32 = Color32::from_rgb(0x20, 0x21, 0x24);
-pub const INK2: Color32 = Color32::from_rgb(0x58, 0x59, 0x5f);
-pub const INK3: Color32 = Color32::from_rgb(0x7a, 0x7b, 0x83);
-pub const ACCENT: Color32 = Color32::from_rgb(0x0b, 0x63, 0xf6);
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
+
+fn pick(light: Color32, dark: Color32) -> Color32 {
+    if is_dark() { dark } else { light }
+}
+
+pub fn ink() -> Color32 {
+    pick(Color32::from_rgb(0x20, 0x21, 0x24), Color32::from_rgb(0xec, 0xed, 0xf1))
+}
+
+pub fn ink2() -> Color32 {
+    pick(Color32::from_rgb(0x58, 0x59, 0x5f), Color32::from_rgb(0xae, 0xb0, 0xba))
+}
+
+pub fn ink3() -> Color32 {
+    pick(Color32::from_rgb(0x7a, 0x7b, 0x83), Color32::from_rgb(0x85, 0x87, 0x92))
+}
+
+pub fn accent() -> Color32 {
+    pick(Color32::from_rgb(0x0b, 0x63, 0xf6), Color32::from_rgb(0x3d, 0x8b, 0xfd))
+}
+
 pub const FILL_BLUE: Color32 = Color32::from_rgb(0x00, 0x88, 0xff);
-pub const HAIR: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xeb);
 pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x38, 0x3c);
-pub const DANGER_DARK: Color32 = Color32::from_rgb(0xc4, 0x32, 0x2b);
-pub const SURFACE: Color32 = Color32::WHITE;
+
+pub fn danger_text() -> Color32 {
+    pick(Color32::from_rgb(0xc4, 0x32, 0x2b), Color32::from_rgb(0xff, 0x6b, 0x63))
+}
+
+pub fn hair() -> Color32 {
+    pick(Color32::from_rgb(0xe8, 0xe8, 0xeb), Color32::from_rgb(0x36, 0x38, 0x3f))
+}
+
+pub fn canvas() -> Color32 {
+    pick(Color32::WHITE, Color32::from_rgb(0x16, 0x17, 0x1a))
+}
+
+pub fn surface() -> Color32 {
+    pick(Color32::WHITE, Color32::from_rgb(0x1f, 0x20, 0x25))
+}
+
+pub fn card() -> Color32 {
+    pick(Color32::from_rgb(0xf3, 0xf4, 0xf7), Color32::from_rgb(0x24, 0x26, 0x2c))
+}
+
+pub fn field() -> Color32 {
+    pick(Color32::WHITE, Color32::from_rgb(0x2b, 0x2d, 0x34))
+}
+
+/// Translucent glass pill background.
+pub fn glass(alpha: u8) -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(252, 252, 252, alpha),
+        Color32::from_rgba_unmultiplied(44, 46, 53, alpha),
+    )
+}
+
+pub fn glass_hover() -> Color32 {
+    pick(Color32::from_rgb(0xf7, 0xf7, 0xf9), Color32::from_rgb(0x34, 0x37, 0x3e))
+}
+
+pub fn glass_pressed() -> Color32 {
+    pick(Color32::from_rgb(0xec, 0xee, 0xf1), Color32::from_rgb(0x40, 0x43, 0x4c))
+}
+
+pub fn glass_disabled() -> Color32 {
+    pick(Color32::from_rgb(0xf6, 0xf6, 0xf8), Color32::from_rgb(0x24, 0x26, 0x2b))
+}
+
+pub fn switch_off() -> Color32 {
+    pick(Color32::from_rgb(0xcf, 0xd1, 0xd6), Color32::from_rgb(0x4a, 0x4d, 0x55))
+}
+
+pub fn segment_bg() -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(118, 118, 128, 30),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+    )
+}
+
+pub fn segment_thumb() -> Color32 {
+    pick(Color32::WHITE, Color32::from_rgb(0x3b, 0x3e, 0x46))
+}
+
+pub fn modal_scrim() -> Color32 {
+    pick(
+        Color32::from_rgba_premultiplied(24, 24, 27, 56),
+        Color32::from_rgba_premultiplied(0, 0, 0, 120),
+    )
+}
+
+pub fn handle() -> Color32 {
+    pick(Color32::from_rgb(0xcf, 0xd1, 0xd6), Color32::from_rgb(0x4a, 0x4d, 0x55))
+}
+
+pub fn find_match() -> Color32 {
+    pick(Color32::from_rgb(255, 235, 150), Color32::from_rgb(0x5c, 0x4c, 0x1a))
+}
+
+pub fn find_active() -> Color32 {
+    pick(Color32::from_rgb(255, 190, 80), Color32::from_rgb(0x8a, 0x66, 0x1c))
+}
+
+pub fn hover_shadow() -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(23, 34, 64, 34),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+    )
+}
+
+pub fn panel_bg() -> Color32 {
+    pick(Color32::from_rgb(0xf4, 0xf5, 0xf8), Color32::from_rgb(0x19, 0x1a, 0x1e))
+}
+
+pub fn panel_tile() -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+    )
+}
+
+pub fn panel_tile_stroke() -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+    )
+}
+
+pub fn panel_card_fill(hovered: bool) -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 225 } else { 185 }),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 30 } else { 16 }),
+    )
+}
+
+pub fn panel_card_stroke() -> Color32 {
+    pick(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+    )
+}
 
 pub fn alpha(color: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
@@ -346,11 +488,11 @@ pub fn circle_button(
     let (fill, stroke, tint) = match style {
         CircleStyle::Glass => {
             if !enabled {
-                (Color32::from_rgb(246, 246, 248), alpha(INK, 20), alpha(INK, 60))
+                (glass_disabled(), alpha(ink(), 20), alpha(ink(), 60))
             } else if hovered {
-                (Color32::from_rgb(247, 247, 249), alpha(INK, 26), INK)
+                (glass_hover(), alpha(ink(), 26), ink())
             } else {
-                (Color32::from_rgba_unmultiplied(252, 252, 252, 240), alpha(INK, 18), INK)
+                (glass(240), alpha(ink(), 18), ink())
             }
         }
         CircleStyle::Red => {
@@ -399,9 +541,9 @@ pub fn toolbar_item(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, enabled: bool) 
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let painter = ui.painter().clone();
     if enabled && response.hovered() {
-        painter.rect_filled(rect, radius(14.0), alpha(INK, 12));
+        painter.rect_filled(rect, radius(14.0), alpha(ink(), 12));
     }
-    let color = if enabled { INK } else { alpha(INK, 80) };
+    let color = if enabled { ink() } else { alpha(ink(), 80) };
     paint_icon(&painter, rect.center(), 18.0, icon, color, 1.8);
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -435,13 +577,13 @@ pub fn pill_button(
     let (fill, stroke, text) = match style {
         PillStyle::Glass => {
             if !enabled {
-                (Color32::from_rgb(246, 246, 248), alpha(INK, 16), alpha(INK, 80))
+                (glass_disabled(), alpha(ink(), 16), alpha(ink(), 80))
             } else if pressed {
-                (Color32::from_rgb(236, 238, 241), alpha(INK, 24), INK)
+                (glass_pressed(), alpha(ink(), 24), ink())
             } else if hovered {
-                (Color32::from_rgb(250, 250, 251), alpha(INK, 30), INK)
+                (glass_hover(), alpha(ink(), 30), ink())
             } else {
-                (Color32::from_rgba_unmultiplied(252, 252, 252, 245), alpha(INK, 22), INK)
+                (glass(245), alpha(ink(), 22), ink())
             }
         }
         PillStyle::Filled => {
@@ -457,20 +599,20 @@ pub fn pill_button(
         }
         PillStyle::Destructive => {
             if !enabled {
-                (alpha(DANGER, 16), Color32::TRANSPARENT, alpha(DANGER_DARK, 90))
+                (alpha(DANGER, 16), Color32::TRANSPARENT, alpha(danger_text(), 90))
             } else if pressed {
-                (alpha(DANGER, 52), Color32::TRANSPARENT, DANGER_DARK)
+                (alpha(DANGER, 52), Color32::TRANSPARENT, danger_text())
             } else if hovered {
-                (alpha(DANGER, 44), Color32::TRANSPARENT, DANGER_DARK)
+                (alpha(DANGER, 44), Color32::TRANSPARENT, danger_text())
             } else {
-                (alpha(DANGER, 30), Color32::TRANSPARENT, DANGER_DARK)
+                (alpha(DANGER, 30), Color32::TRANSPARENT, danger_text())
             }
         }
         PillStyle::BlueTint => {
             if hovered {
-                (alpha(ACCENT, 40), alpha(ACCENT, 70), ACCENT)
+                (alpha(accent(), 40), alpha(accent(), 70), accent())
             } else {
-                (alpha(ACCENT, 26), alpha(ACCENT, 56), ACCENT)
+                (alpha(accent(), 26), alpha(accent(), 56), accent())
             }
         }
         PillStyle::Yellow => {
@@ -509,12 +651,12 @@ pub fn paint_group(painter: &Painter, rect: Rect) {
     painter.rect_filled(
         rect,
         radius(rect.height() / 2.0),
-        Color32::from_rgba_unmultiplied(252, 252, 252, 240),
+        glass(240),
     );
     painter.rect_stroke(
         rect,
         radius(rect.height() / 2.0),
-        Stroke::new(1.0, alpha(INK, 18)),
+        Stroke::new(1.0, alpha(ink(), 18)),
         StrokeKind::Inside,
     );
 }
@@ -535,12 +677,12 @@ pub fn search_field(
     painter.rect_filled(
         rect,
         radius(corner),
-        Color32::from_rgba_unmultiplied(252, 252, 252, 242),
+        glass(242),
     );
     painter.rect_stroke(
         rect,
         radius(corner),
-        Stroke::new(1.0, alpha(INK, 22)),
+        Stroke::new(1.0, alpha(ink(), 22)),
         StrokeKind::Inside,
     );
     paint_icon(
@@ -548,7 +690,7 @@ pub fn search_field(
         pos2(rect.min.x + 21.0, rect.center().y),
         18.0,
         Icon::Search,
-        alpha(INK, 170),
+        alpha(ink(), 170),
         1.8,
     );
     let trailing_width = if trailing.is_empty() { 4.0 } else { 42.0 };
@@ -563,8 +705,8 @@ pub fn search_field(
             .frame(Frame::NONE)
             .margin(egui::Margin::symmetric(0, 4))
             .font(FontId::new(14.0, FontFamily::Proportional))
-            .text_color(INK)
-            .hint_text(egui::RichText::new(placeholder).color(INK3))
+            .text_color(ink())
+            .hint_text(egui::RichText::new(placeholder).color(ink3()))
             .desired_width(inner.width()),
     );
     if *focus_pending {
@@ -577,7 +719,7 @@ pub fn search_field(
             Align2::RIGHT_CENTER,
             trailing,
             FontId::proportional(12.0),
-            INK3,
+            ink3(),
         );
     }
     response
@@ -585,11 +727,11 @@ pub fn search_field(
 
 /// Small keycap box used by shortcut fields and clipboard hints.
 pub fn keycap(painter: &Painter, rect: Rect, text: &str) {
-    painter.rect_filled(rect, radius(5.0), Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+    painter.rect_filled(rect, radius(5.0), glass(210));
     painter.rect_stroke(
         rect,
         radius(5.0),
-        Stroke::new(1.0, alpha(INK, 22)),
+        Stroke::new(1.0, alpha(ink(), 22)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -597,7 +739,7 @@ pub fn keycap(painter: &Painter, rect: Rect, text: &str) {
         Align2::CENTER_CENTER,
         text,
         FontId::proportional(11.5),
-        INK,
+        ink(),
     );
 }
 
@@ -641,7 +783,7 @@ pub fn switch(ui: &mut Ui, id: Id, rect: Rect, checked: &mut bool) -> Response {
     painter.rect_filled(
         track,
         radius(10.0),
-        if on { Color32::from_rgb(0x34, 0xc7, 0x59) } else { Color32::from_rgb(0xcf, 0xd1, 0xd6) },
+        if on { Color32::from_rgb(0x34, 0xc7, 0x59) } else { switch_off() },
     );
     let thumb_x = if on { track.max.x - 11.0 } else { track.min.x + 11.0 };
     let thumb = Rect::from_center_size(pos2(thumb_x, track.center().y), vec2(16.0, 16.0));
@@ -656,11 +798,11 @@ pub fn switch(ui: &mut Ui, id: Id, rect: Rect, checked: &mut bool) -> Response {
 /// Two-option segmented control; returns Some(new_index) when clicked.
 pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usize) -> Option<usize> {
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, radius(9.0), Color32::from_rgba_unmultiplied(118, 118, 128, 30));
+    painter.rect_filled(rect, radius(9.0), segment_bg());
     painter.rect_stroke(
         rect,
         radius(9.0),
-        Stroke::new(1.0, alpha(INK, 16)),
+        Stroke::new(1.0, alpha(ink(), 16)),
         StrokeKind::Inside,
     );
     let tab_w = rect.width() / labels.len() as f32;
@@ -673,11 +815,11 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
         if index == selected {
             let thumb = tab.shrink(2.0);
             shadow(&painter, thumb, 7.0, [0, 1], 3, 0, Color32::from_black_alpha(24));
-            painter.rect_filled(thumb, radius(7.0), Color32::WHITE);
+            painter.rect_filled(thumb, radius(7.0), segment_thumb());
             painter.rect_stroke(
                 thumb,
                 radius(7.0),
-                Stroke::new(1.0, alpha(INK, 18)),
+                Stroke::new(1.0, alpha(ink(), 18)),
                 StrokeKind::Inside,
             );
         }
@@ -690,7 +832,7 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
             Align2::CENTER_CENTER,
             *label,
             FontId::proportional(13.0),
-            if index == selected { INK } else { INK2 },
+            if index == selected { ink() } else { ink2() },
         );
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -702,9 +844,9 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
 /// White card frame for modals.
 pub fn modal_frame() -> Frame {
     Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .corner_radius(radius(16.0))
-        .stroke(Stroke::new(1.0, HAIR))
+        .stroke(Stroke::new(1.0, hair()))
         .inner_margin(egui::Margin::ZERO)
         .shadow(Shadow {
             offset: [0, 16],
@@ -714,7 +856,6 @@ pub fn modal_frame() -> Frame {
         })
 }
 
-pub const MODAL_SCRIM: Color32 = Color32::from_rgba_premultiplied(24, 24, 27, 56);
 
 /// Simple confirm dialog matching the WebView modal: title bar, body text, footer buttons.
 /// Returns Some(index) when one of the footer buttons is clicked, None otherwise.
@@ -744,20 +885,20 @@ pub fn confirm_modal_enabled(
 ) -> Option<usize> {
     let mut clicked: Option<usize> = None;
     let response = egui::Modal::new(id)
-        .backdrop_color(MODAL_SCRIM)
+        .backdrop_color(modal_scrim())
         .frame(modal_frame())
         .show(ctx, |ui| {
             ui.set_width(420.0);
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.label(egui::RichText::new(title).size(16.0).strong().color(INK));
+                ui.label(egui::RichText::new(title).size(16.0).strong().color(ink()));
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
                 ui.add(
-                    egui::Label::new(egui::RichText::new(body).size(14.5).color(INK2)).wrap(),
+                    egui::Label::new(egui::RichText::new(body).size(14.5).color(ink2())).wrap(),
                 );
                 ui.add_space(20.0);
             });
@@ -866,11 +1007,11 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
             ui.set_min_size(card.size());
             let painter = ui.painter().clone();
             big_shadow(&painter, card, 16.0);
-            painter.rect_filled(card, radius(16.0), SURFACE);
+            painter.rect_filled(card, radius(16.0), surface());
             painter.rect_stroke(
                 card,
                 radius(16.0),
-                Stroke::new(1.0, alpha(INK, 18)),
+                Stroke::new(1.0, alpha(ink(), 18)),
                 StrokeKind::Inside,
             );
             let mut row_y = card.min.y + padding;
@@ -882,7 +1023,7 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
                             &painter,
                             pos2(card.min.x + 10.0, line_y),
                             pos2(card.max.x - 10.0, line_y),
-                            HAIR,
+                            hair(),
                             1.0,
                         );
                         row_y += sep_h;
@@ -898,15 +1039,15 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
                             if entry.enabled { Sense::click() } else { Sense::hover() },
                         );
                         if entry.enabled && response.hovered() {
-                            painter.rect_filled(rect, radius(10.0), alpha(INK, 16));
+                            painter.rect_filled(rect, radius(10.0), alpha(ink(), 16));
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         let color = if !entry.enabled {
-                            alpha(INK, 100)
+                            alpha(ink(), 100)
                         } else if entry.destructive {
                             DANGER
                         } else {
-                            INK
+                            ink()
                         };
                         let mut text_x = rect.min.x + 10.0;
                         if let Some(icon) = entry.icon {
@@ -933,7 +1074,7 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
                                 Align2::RIGHT_CENTER,
                                 hint,
                                 FontId::proportional(12.0),
-                                INK3,
+                                ink3(),
                             );
                         }
                         if entry.enabled && response.clicked() {
