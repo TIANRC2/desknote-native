@@ -4780,7 +4780,11 @@ impl NativeApp {
         for (id, _, window) in &self.windows {
             if let Some(existing) = window.note_path() {
                 if existing.to_string_lossy().to_lowercase() == target {
+                    // 主窗口可能藏在托盘或最小化，只发 Focus 不会显示出来
+                    ctx.send_viewport_cmd_to(*id, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(*id, ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
+                    ctx.request_repaint();
                     return;
                 }
             }
@@ -5246,6 +5250,7 @@ impl eframe::App for NativeApp {
         self.pending_tray_spawn = false;
         let mut remove = Vec::new();
         let mut install_request = false;
+        let mut overview_request = false;
 
         self.windows[0].2.ui_window(ui);
         if self.windows[0].2.take_new_window_request() {
@@ -5255,17 +5260,7 @@ impl eframe::App for NativeApp {
             install_request = true;
         }
         if self.windows[0].2.take_open_overview_request() {
-            if let Some((id, _, _)) = &self.overview {
-                ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
-            } else {
-                let id = egui::ViewportId::from_hash_of("overview-window");
-                let builder = egui::ViewportBuilder::default()
-                    .with_inner_size([1040.0, 720.0])
-                    .with_min_inner_size([640.0, 480.0])
-                    .with_title("全部便笺");
-                self.overview = Some((id, builder, Overview::new()));
-                self.focus_overview = true;
-            }
+            overview_request = true;
         }
 
         for index in 1..self.windows.len() {
@@ -5290,8 +5285,26 @@ impl eframe::App for NativeApp {
             if window.take_install_request() {
                 install_request = true;
             }
+            if window.take_open_overview_request() {
+                overview_request = true;
+            }
             if closed {
                 remove.push(index);
+            }
+        }
+        if overview_request {
+            if let Some((id, _, _)) = &self.overview {
+                ctx.send_viewport_cmd_to(*id, ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(*id, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
+            } else {
+                let id = egui::ViewportId::from_hash_of("overview-window");
+                let builder = egui::ViewportBuilder::default()
+                    .with_inner_size([1040.0, 720.0])
+                    .with_min_inner_size([640.0, 480.0])
+                    .with_title("全部便笺");
+                self.overview = Some((id, builder, Overview::new()));
+                self.focus_overview = true;
             }
         }
         self.process_quit_outcome(&ctx);
