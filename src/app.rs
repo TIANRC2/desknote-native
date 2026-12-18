@@ -2840,6 +2840,7 @@ impl DesknoteApp {
         let mut clear_save = false;
         let mut pick_cache = false;
         let mut reset_cache = false;
+        let mut open_cache = false;
         let mut cleanup = false;
         let mut update_check = false;
         let mut update_download = false;
@@ -3188,6 +3189,24 @@ impl DesknoteApp {
                                     pick_cache = true;
                                 }
                                 bx -= choose_w + 8.0;
+                                let open_w = 84.0;
+                                let open_rect = Rect::from_min_size(
+                                    pos2(bx - open_w, row.center().y - 16.0),
+                                    egui::vec2(open_w, 32.0),
+                                );
+                                if ui::pill_button(
+                                    ui,
+                                    Id::unique(("set-cache-open", self.instance_id)),
+                                    open_rect,
+                                    "打开文件夹",
+                                    PillStyle::Glass,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    open_cache = true;
+                                }
+                                bx -= open_w + 8.0;
                                 if !self.settings_cache_dir.is_empty() {
                                     let reset_w = 78.0;
                                     let reset_rect = Rect::from_min_size(
@@ -3405,6 +3424,16 @@ impl DesknoteApp {
                     },
                     Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
                 }
+            }
+        }
+        if open_cache {
+            let dir = self.store.cache_dir().to_path_buf();
+            let result = std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("无法创建缓存文件夹：{e}"))
+                .and_then(|()| crate::attachments::open_path(&dir));
+            match result {
+                Ok(()) => self.settings_error = None,
+                Err(error) => self.settings_error = Some(error),
             }
         }
         if cleanup {
