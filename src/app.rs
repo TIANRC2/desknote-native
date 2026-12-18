@@ -2201,6 +2201,30 @@ impl DesknoteApp {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
         let origin = rect.min;
+        let last_paragraph = index + 1 >= self.doc.paragraph_count();
+        let mark_size = text_size * 0.62;
+        let mark_font = FontId::new(mark_size, FontFamily::Monospace);
+        let mark_color = ui::alpha(ui::INK3, 140);
+        for (row_index, row) in galley.rows.iter().enumerate() {
+            let is_last_row = row_index + 1 == galley.rows.len();
+            if !row.ends_with_newline && !(is_last_row && !last_paragraph) {
+                continue;
+            }
+            let (end_x, baseline) = match row.glyphs.last() {
+                Some(glyph) => (
+                    row.pos.x + glyph.pos.x + glyph.advance_width,
+                    row.pos.y + glyph.pos.y,
+                ),
+                None => (row.pos.x, row.pos.y + row.size.y * 0.8),
+            };
+            ui.painter().text(
+                origin + vec2(end_x + mark_size * 0.18, baseline + mark_size * 0.14),
+                Align2::LEFT_BOTTOM,
+                "↵",
+                mark_font.clone(),
+                mark_color,
+            );
+        }
         let preedit_geom = preedit_target.and_then(|(paragraph, offset, cursor, _)| {
             if paragraph != index || preedit_text.is_empty() {
                 return None;
