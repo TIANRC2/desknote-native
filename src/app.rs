@@ -2309,6 +2309,15 @@ impl DesknoteApp {
             map,
             origin,
         };
+        // egui 在任何鼠标按下时都会让非悬停控件让出焦点；右键不经过段落点击逻辑，
+        // 需要在绘制前恢复编辑器焦点，否则选区会消失。
+        let secondary_pressed =
+            ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary));
+        if response.secondary_clicked() || (secondary_pressed && response.hovered()) {
+            ui.memory_mut(|memory| {
+                memory.request_focus(Id::unique(("note-editor", self.instance_id)))
+            });
+        }
         self.editor.paragraph(ui, &response, &index, laid);
         if let Some((start_rect, end_rect, restore)) = preedit_geom {
             let painter = ui.painter().clone();
@@ -2387,6 +2396,9 @@ impl DesknoteApp {
                 }
             }
             if media_response.secondary_clicked() && self.popup.is_none() {
+                ui.memory_mut(|memory| {
+                    memory.request_focus(Id::unique(("note-editor", self.instance_id)))
+                });
                 if matches!(media, Media::Image { .. })
                     && !self.selected_media.contains(&(index, offset))
                 {
@@ -4299,6 +4311,14 @@ impl DesknoteApp {
                                     }
                                 }
                             }
+                        } else if self.popup.as_ref().is_some_and(|popup| {
+                            matches!(popup.kind, PopupKind::EditorMenu | PopupKind::FileMenu(_))
+                        }) {
+                            // 右键菜单打开时编辑器不注册控件，焦点会因“控件消失”被清掉，
+                            // 选区随之不再绘制；这里保持注册并在点击菜单时恢复焦点。
+                            let id = Id::unique(("note-editor", self.instance_id));
+                            ui.interact(ui.clip_rect(), id, Sense::focusable_noninteractive());
+                            ui.memory_mut(|memory| memory.request_focus(id));
                         }
 
                         let collapsed = self.collapsed;
