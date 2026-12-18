@@ -184,27 +184,27 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                 ui::paint_icon(
                     &painter,
                     icon_rect.center(),
-                    22.0,
+                    26.0,
                     Icon::Note,
                     ui::INK3,
-                    1.2,
+                    1.8,
                 );
                 y += 48.0 + 10.0;
                 painter.text(
                     pos2(cx, y + 7.0),
                     Align2::CENTER_CENTER,
                     "还没有内容",
-                    FontId::proportional(13.0),
+                    FontId::proportional(14.5),
                     ui::INK2,
                 );
                 y += 14.0 + 10.0;
                 let line1 = "在便笺里选中文字、图片或文件，按";
-                let line_h = 11.5 * 1.7;
+                let line_h = 12.5 * 1.7;
                 painter.text(
                     pos2(cx, y + line_h / 2.0),
                     Align2::CENTER_CENTER,
                     line1,
-                    FontId::proportional(11.5),
+                    FontId::proportional(12.5),
                     ui::INK3,
                 );
                 y += line_h + 2.0;
@@ -214,10 +214,10 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                 let caps_w: f32 =
                     widths.iter().sum::<f32>() + 3.0 * parts.len().saturating_sub(1) as f32;
                 let tail = " 复制";
-                let tail_w = ui::text_width(ui, tail, FontId::proportional(11.5));
+                let tail_w = ui::text_width(ui, tail, FontId::proportional(12.5));
                 let mut x = cx - (caps_w + tail_w) / 2.0;
                 for (part, w) in parts.iter().zip(widths) {
-                    let cap = Rect::from_min_size(pos2(x, y + (line_h - 18.0) / 2.0), vec2(w, 18.0));
+                    let cap = Rect::from_min_size(pos2(x, y + (line_h - 20.0) / 2.0), vec2(w, 20.0));
                     ui::keycap(&painter, cap, part);
                     x += w + 3.0;
                 }
@@ -225,7 +225,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     pos2(x, y + line_h / 2.0),
                     Align2::LEFT_CENTER,
                     tail,
-                    FontId::proportional(11.5),
+                    FontId::proportional(12.5),
                     ui::INK3,
                 );
                 return;
@@ -243,8 +243,8 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                             ui.spacing_mut().item_spacing.y = 7.0;
                             let item_w = (full_w - 28.0).max(80.0);
                             ui.set_width(item_w);
-                            let text_font = FontId::proportional(12.5);
-                            let meta_font = FontId::proportional(10.5);
+                            let text_font = FontId::proportional(13.5);
+                            let meta_font = FontId::proportional(11.5);
                             for (index, entry) in items.iter().enumerate() {
                                 let preview = if entry.preview.trim().is_empty() {
                                     "图片".to_string()
@@ -258,11 +258,11 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                                     item_w - 18.0,
                                     text_font.clone(),
                                     ui::INK,
-                                    12.5 * 1.45,
+                                    13.5 * 1.45,
                                     2,
                                 );
                                 let meta = ago(entry.at);
-                                let meta_h = 13.0;
+                                let meta_h = 15.0;
                                 let height = 9.0 + text.size().y + 2.0 + meta_h + 9.0;
                                 let (rect, response) =
                                     ui.allocate_exact_size(vec2(item_w, height), Sense::click());
@@ -337,7 +337,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
     for (col, row) in [(0.0, 0.0), (4.0, 0.0), (0.0, 5.0), (4.0, 5.0), (0.0, 10.0), (4.0, 10.0)] {
         painter.circle_filled(
             pos2(grip_rect.min.x + 5.0 + col, grip_rect.min.y + 4.0 + row),
-            1.2,
+            1.5,
             grip_color,
         );
     }
@@ -345,12 +345,12 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
         pos2(screen.min.x + 34.0, header_center_y),
         Align2::LEFT_CENTER,
         "剪贴板",
-        FontId::new(14.0, FontFamily::Name("bold".into())),
+        FontId::new(15.5, FontFamily::Name("bold".into())),
         ui::INK,
     );
     let close_rect = Rect::from_min_size(
-        pos2(screen.max.x - 16.0 - 28.0, screen.min.y + 12.0),
-        vec2(28.0, 28.0),
+        pos2(screen.max.x - 16.0 - 32.0, screen.min.y + 10.0),
+        vec2(32.0, 32.0),
     );
     if ui::circle_button(
         ui,
@@ -367,10 +367,10 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
 
     // Floating clear button at bottom-right.
     let label = "清空";
-    let w = ui::text_width(ui, label, FontId::proportional(13.0)) + 26.0;
+    let w = ui::text_width(ui, label, FontId::proportional(14.0)) + 28.0;
     let clear_rect = Rect::from_min_size(
-        pos2(screen.max.x - 16.0 - w, screen.max.y - 12.0 - 28.0),
-        vec2(w, 28.0),
+        pos2(screen.max.x - 16.0 - w, screen.max.y - 12.0 - 30.0),
+        vec2(w, 30.0),
     );
     let enabled = !items.is_empty();
     let clear_response = ui.interact(
@@ -394,7 +394,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
         clear_rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
+        FontId::proportional(14.0),
         Color32::WHITE,
     );
     if hovered {

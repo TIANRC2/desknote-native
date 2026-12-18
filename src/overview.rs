@@ -24,7 +24,7 @@ const PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_NOTES: usize = 200;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_HEIGHT: f32 = 150.0;
-const HEAD_HEIGHT: f32 = 26.0;
+const HEAD_HEIGHT: f32 = 28.0;
 const COL_GAP: f32 = 32.0;
 const ROW_GAP: f32 = 26.0;
 
@@ -115,17 +115,17 @@ impl Overview {
         ui::paint_icon(
             &painter,
             icon_rect.center(),
-            28.0,
+            30.0,
             icon,
-            Color32::from_rgb(0x7b, 0x7c, 0x85),
-            1.5,
+            Color32::from_rgb(0x6e, 0x6f, 0x78),
+            1.9,
         );
         y += 68.0 + 20.0;
         painter.text(
             pos2(cx, y + 11.0),
             Align2::CENTER_CENTER,
             title,
-            FontId::new(16.0, FontFamily::Name("bold".into())),
+            FontId::new(17.0, FontFamily::Name("bold".into())),
             ui::INK,
         );
         y += 22.0 + 8.0;
@@ -135,50 +135,50 @@ impl Overview {
             ..Default::default()
         };
         job.halign = Align::Center;
-        let mut format = TextFormat::simple(FontId::proportional(12.5), ui::INK2);
-        format.line_height = Some(12.5 * 1.7);
+        let mut format = TextFormat::simple(FontId::proportional(13.5), ui::INK2);
+        format.line_height = Some(13.5 * 1.7);
         job.append(body, 0.0, format);
         let galley = painter.layout_job(job);
         let height = galley.size().y;
         painter.galley(pos2(cx - galley.size().x / 2.0, y), galley, ui::INK2);
         y += height + 22.0;
         if let Some((label, style)) = action {
-            let w = (ui::text_width(ui, label, FontId::proportional(13.0)) + 30.0).max(64.0);
-            let rect = Rect::from_min_size(pos2(cx - w / 2.0, y), vec2(w, 32.0));
+            let w = (ui::text_width(ui, label, FontId::proportional(14.0)) + 30.0).max(68.0);
+            let rect = Rect::from_min_size(pos2(cx - w / 2.0, y), vec2(w, 34.0));
             if ui::pill_button(ui, Id::unique(("overview-empty-action", label)), rect, label, style, true)
                 .clicked()
             {
                 self.empty_action_clicked = true;
             }
-            y += 32.0;
+            y += 34.0;
         }
         y
     }
 
     fn draw_path_pill(&self, painter: &egui::Painter, ui: &Ui, screen: Rect, y: f32, path: &str) {
-        let font = FontId::proportional(11.5);
+        let font = FontId::proportional(12.5);
         let text_w = ui::text_width(ui, path, font.clone());
-        let w = (text_w + 13.0 + 7.0 + 22.0).min(460.0);
+        let w = (text_w + 15.0 + 7.0 + 24.0).min(460.0);
         let cx = screen.center().x;
-        let rect = Rect::from_min_size(pos2(cx - w / 2.0, y + 14.0), vec2(w, 27.0));
+        let rect = Rect::from_min_size(pos2(cx - w / 2.0, y + 14.0), vec2(w, 30.0));
         painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0xf5, 0xf6, 0xf8));
         ui::paint_icon(
             painter,
-            pos2(rect.min.x + 11.0 + 6.5, rect.center().y),
-            13.0,
+            pos2(rect.min.x + 11.0 + 7.5, rect.center().y),
+            15.0,
             Icon::Folder,
             ui::INK2,
-            1.3,
+            1.8,
         );
         let galley = fit_text(
             painter,
             path,
-            (rect.width() - 11.0 - 13.0 - 7.0 - 11.0).max(20.0),
+            (rect.width() - 11.0 - 15.0 - 7.0 - 11.0).max(20.0),
             font,
             ui::INK2,
         );
         painter.galley(
-            pos2(rect.min.x + 11.0 + 13.0 + 7.0, rect.center().y - galley.size().y / 2.0),
+            pos2(rect.min.x + 11.0 + 15.0 + 7.0, rect.center().y - galley.size().y / 2.0),
             galley,
             ui::INK2,
         );
@@ -400,7 +400,7 @@ impl Overview {
                                     let y = grid_rect.min.y + row as f32 * row_pitch;
                                     let head_rect = Rect::from_min_size(
                                         pos2(x, y),
-                                        vec2(CARD_WIDTH, 18.0),
+                                        vec2(CARD_WIDTH, 20.0),
                                     );
                                     let card_rect = Rect::from_min_size(
                                         pos2(x, y + HEAD_HEIGHT),
@@ -426,9 +426,9 @@ impl Overview {
                                     );
 
                                     let has_check = self.selecting || selected;
-                                    let title_x = head_rect.min.x + 2.0 + if has_check { 22.0 } else { 0.0 };
+                                    let title_x = head_rect.min.x + 2.0 + if has_check { 24.0 } else { 0.0 };
                                     let when = format_when(modified);
-                                    let when_w = ui::text_width(&*ui, &when, FontId::proportional(10.5));
+                                    let when_w = ui::text_width(&*ui, &when, FontId::proportional(11.5));
                                     let title_max = (head_rect.max.x - 2.0 - title_x - when_w - 8.0).max(20.0);
                                     let title_color = if hovered || menu_open {
                                         ui::ACCENT
@@ -439,7 +439,7 @@ impl Overview {
                                         &painter,
                                         &title,
                                         title_max,
-                                        FontId::new(13.0, FontFamily::Name("bold".into())),
+                                        FontId::new(14.0, FontFamily::Name("bold".into())),
                                         title_color,
                                     );
                                     painter.galley(
@@ -452,7 +452,7 @@ impl Overview {
                                             pos2(head_rect.max.x - 2.0, head_rect.center().y),
                                             Align2::RIGHT_CENTER,
                                             &when,
-                                            FontId::proportional(10.5),
+                                            FontId::proportional(11.5),
                                             ui::INK3,
                                         );
                                     }
@@ -521,10 +521,10 @@ impl Overview {
                                         ..Default::default()
                                     };
                                     let mut format = TextFormat::simple(
-                                        FontId::proportional(11.2),
+                                        FontId::proportional(12.2),
                                         if text == "（空便笺）" { ui::INK3 } else { ui::INK },
                                     );
-                                    format.line_height = Some(11.2 * 1.4);
+                                    format.line_height = Some(12.2 * 1.45);
                                     job.append(&text, 0.0, format);
                                     let body = body_painter.layout_job(job);
                                     let body_h = body.size().y;
@@ -600,22 +600,22 @@ impl Overview {
 
                                     // Check circle
                                     if has_check {
-                                        let center = pos2(head_rect.min.x + 10.0, head_rect.center().y);
+                                        let center = pos2(head_rect.min.x + 11.0, head_rect.center().y);
                                         if selected {
                                             ui::shadow(
                                                 &painter,
-                                                Rect::from_center_size(center, vec2(16.0, 16.0)),
-                                                8.0,
+                                                Rect::from_center_size(center, vec2(18.0, 18.0)),
+                                                9.0,
                                                 [0, 1],
                                                 3,
                                                 0,
                                                 ui::alpha(ui::ACCENT, 60),
                                             );
-                                            painter.circle_filled(center, 8.0, ui::ACCENT);
+                                            painter.circle_filled(center, 9.0, ui::ACCENT);
                                             ui::paint_icon(
                                                 &painter,
                                                 center,
-                                                11.0,
+                                                13.0,
                                                 Icon::Check,
                                                 Color32::WHITE,
                                                 2.0,
@@ -623,18 +623,18 @@ impl Overview {
                                         } else {
                                             ui::shadow(
                                                 &painter,
-                                                Rect::from_center_size(center, vec2(16.0, 16.0)),
-                                                8.0,
+                                                Rect::from_center_size(center, vec2(18.0, 18.0)),
+                                                9.0,
                                                 [0, 1],
                                                 3,
                                                 0,
                                                 Color32::from_black_alpha(26),
                                             );
-                                            painter.circle_filled(center, 8.0, Color32::WHITE);
+                                            painter.circle_filled(center, 9.0, Color32::WHITE);
                                             painter.circle_stroke(
                                                 center,
-                                                7.5,
-                                                Stroke::new(1.0, Color32::from_black_alpha(36)),
+                                                8.5,
+                                                Stroke::new(1.2, Color32::from_black_alpha(36)),
                                             );
                                         }
                                     }
@@ -642,8 +642,8 @@ impl Overview {
                                     // Hover delete button (top-right of the card wrap)
                                     if !self.selecting && (hovered || menu_open) {
                                         let delete_rect = Rect::from_min_size(
-                                            pos2(head_rect.max.x - 20.0, head_rect.min.y - 2.0),
-                                            vec2(20.0, 18.0),
+                                            pos2(head_rect.max.x - 22.0, head_rect.min.y - 2.0),
+                                            vec2(22.0, 20.0),
                                         );
                                         let delete_response = ui.interact(
                                             delete_rect,
@@ -660,14 +660,14 @@ impl Overview {
                                         ui::paint_icon(
                                             &painter,
                                             delete_rect.center(),
-                                            13.0,
+                                            15.0,
                                             Icon::Trash,
                                             if delete_response.hovered() {
                                                 Color32::from_rgb(255, 59, 48)
                                             } else {
                                                 ui::INK3
                                             },
-                                            1.3,
+                                            1.8,
                                         );
                                         if delete_response.clicked() {
                                             self.delete_targets = Some(vec![path.clone()]);
@@ -819,7 +819,7 @@ impl Overview {
                         pos2(screen.max.x - 20.0, screen.max.y - 12.0),
                         Align2::RIGHT_BOTTOM,
                         label,
-                        FontId::proportional(12.0),
+                        FontId::proportional(13.0),
                         ui::INK2,
                     );
                 }
@@ -1025,7 +1025,7 @@ impl Overview {
             pos2(screen.center().x, top + h / 2.0),
             Align2::CENTER_CENTER,
             "全部便笺",
-            FontId::new(15.0, FontFamily::Name("bold".into())),
+            FontId::new(16.0, FontFamily::Name("bold".into())),
             ui::INK,
         );
 
@@ -1067,7 +1067,7 @@ impl Overview {
         right -= 36.0 + 8.0;
         if !self.entries.is_empty() {
             let label = if self.selecting { "完成" } else { "选择" };
-            let w = ui::text_width(ui, label, FontId::proportional(13.0)) + 30.0;
+            let w = ui::text_width(ui, label, FontId::proportional(14.0)) + 30.0;
             let rect = Rect::from_min_size(pos2(right - w, top + 1.0), vec2(w, 34.0));
             let style = if self.selecting {
                 PillStyle::BlueTint
@@ -1089,7 +1089,7 @@ impl Overview {
         }
         if !self.selected.is_empty() {
             let label = format!("删除 {} 篇", self.selected.len());
-            let w = ui::text_width(ui, &label, FontId::proportional(13.0)) + 30.0;
+            let w = ui::text_width(ui, &label, FontId::proportional(14.0)) + 30.0;
             let rect = Rect::from_min_size(pos2(right - w, top + 1.0), vec2(w, 34.0));
             if ui::pill_button(
                 ui,

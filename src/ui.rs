@@ -8,8 +8,8 @@ use eframe::egui::{
 };
 
 pub const INK: Color32 = Color32::from_rgb(0x20, 0x21, 0x24);
-pub const INK2: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x70);
-pub const INK3: Color32 = Color32::from_rgb(0x9a, 0x9a, 0xa0);
+pub const INK2: Color32 = Color32::from_rgb(0x58, 0x59, 0x5f);
+pub const INK3: Color32 = Color32::from_rgb(0x7a, 0x7b, 0x83);
 pub const ACCENT: Color32 = Color32::from_rgb(0x0b, 0x63, 0xf6);
 pub const FILL_BLUE: Color32 = Color32::from_rgb(0x00, 0x88, 0xff);
 pub const HAIR: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xeb);
@@ -89,6 +89,8 @@ fn polyline(painter: &Painter, points: &[(f32, f32)], map: &impl Fn(f32, f32) ->
 
 /// Draw a line icon centred on `center`; `size` is the square box in points.
 pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32, width: f32) {
+    // Thin 1px strokes alias badly on 1x displays; keep every icon line legible.
+    let width = width.max(1.7);
     let s = size / 16.0;
     let m = |x: f32, y: f32| pos2(center.x + (x - 8.0) * s, center.y + (y - 8.0) * s);
     match icon {
@@ -383,8 +385,8 @@ pub fn circle_button(
     if stroke != Color32::TRANSPARENT {
         painter.rect_stroke(rect, radius(corner), Stroke::new(1.0, stroke), StrokeKind::Inside);
     }
-    let icon_size = rect.width() * 0.45;
-    let w = if icon == Icon::Close { 1.8 } else { 1.3 };
+    let icon_size = rect.width() * 0.5;
+    let w = if icon == Icon::Close { 2.1 } else { 1.8 };
     paint_icon(&painter, rect.center(), icon_size, icon, tint, w);
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -400,7 +402,7 @@ pub fn toolbar_item(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, enabled: bool) 
         painter.rect_filled(rect, radius(14.0), alpha(INK, 12));
     }
     let color = if enabled { INK } else { alpha(INK, 80) };
-    paint_icon(&painter, rect.center(), 16.0, icon, color, 1.3);
+    paint_icon(&painter, rect.center(), 18.0, icon, color, 1.8);
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -492,7 +494,7 @@ pub fn pill_button(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
+        FontId::proportional(14.0),
         if enabled { text } else { text },
     );
     if enabled && hovered {
@@ -543,15 +545,15 @@ pub fn search_field(
     );
     paint_icon(
         &painter,
-        pos2(rect.min.x + 20.0, rect.center().y),
-        16.0,
+        pos2(rect.min.x + 21.0, rect.center().y),
+        18.0,
         Icon::Search,
-        alpha(INK, 140),
-        1.2,
+        alpha(INK, 170),
+        1.8,
     );
     let trailing_width = if trailing.is_empty() { 4.0 } else { 42.0 };
     let inner = Rect::from_min_max(
-        pos2(rect.min.x + 38.0, rect.min.y + 4.0),
+        pos2(rect.min.x + 40.0, rect.min.y + 4.0),
         pos2(rect.max.x - trailing_width, rect.max.y - 4.0),
     );
     let response = ui.put(
@@ -560,7 +562,7 @@ pub fn search_field(
             .id(id)
             .frame(Frame::NONE)
             .margin(egui::Margin::symmetric(0, 4))
-            .font(FontId::new(13.0, FontFamily::Proportional))
+            .font(FontId::new(14.0, FontFamily::Proportional))
             .text_color(INK)
             .hint_text(egui::RichText::new(placeholder).color(INK3))
             .desired_width(inner.width()),
@@ -574,7 +576,7 @@ pub fn search_field(
             pos2(rect.max.x - 16.0, rect.center().y),
             Align2::RIGHT_CENTER,
             trailing,
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             INK3,
         );
     }
@@ -594,13 +596,13 @@ pub fn keycap(painter: &Painter, rect: Rect, text: &str) {
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::proportional(10.5),
+        FontId::proportional(11.5),
         INK,
     );
 }
 
 pub fn keycap_width(ui: &Ui, text: &str) -> f32 {
-    let w = text_width(ui, text, FontId::proportional(10.5));
+    let w = text_width(ui, text, FontId::proportional(11.5));
     (w + 9.0).max(20.0)
 }
 
@@ -611,7 +613,7 @@ pub fn paint_keycaps(painter: &Painter, ui: &Ui, rect: Rect, combo: &str) {
     let total: f32 = widths.iter().sum::<f32>() + 3.0 * (parts.len().saturating_sub(1)) as f32;
     let mut x = rect.max.x - total;
     for (part, w) in parts.iter().zip(widths) {
-        let cap = Rect::from_min_size(pos2(x, rect.center().y - 9.0), vec2(w, 18.0));
+        let cap = Rect::from_min_size(pos2(x, rect.center().y - 10.0), vec2(w, 20.0));
         keycap(painter, cap, part);
         x += w + 3.0;
     }
@@ -687,7 +689,7 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
             tab.center(),
             Align2::CENTER_CENTER,
             *label,
-            FontId::proportional(12.0),
+            FontId::proportional(13.0),
             if index == selected { INK } else { INK2 },
         );
         if response.hovered() {
@@ -749,13 +751,13 @@ pub fn confirm_modal_enabled(
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.label(egui::RichText::new(title).size(15.0).strong().color(INK));
+                ui.label(egui::RichText::new(title).size(16.0).strong().color(INK));
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
                 ui.add(
-                    egui::Label::new(egui::RichText::new(body).size(13.5).color(INK2)).wrap(),
+                    egui::Label::new(egui::RichText::new(body).size(14.5).color(INK2)).wrap(),
                 );
                 ui.add_space(20.0);
             });
@@ -765,9 +767,9 @@ pub fn confirm_modal_enabled(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(20.0);
                     for (index, (label, style, enabled)) in buttons.iter().enumerate().rev() {
-                        let w = (text_width(ui, label, FontId::proportional(13.0)) + 30.0).max(64.0);
+                        let w = (text_width(ui, label, FontId::proportional(14.0)) + 30.0).max(68.0);
                         let (rect, _) =
-                            ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+                            ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
                         let response = pill_button(
                             ui,
                             id.with(("btn", index)),
@@ -813,8 +815,8 @@ pub enum MenuOutcome {
 pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], width: f32) -> MenuOutcome {
     let screen = ctx.content_rect();
     let padding = 6.0;
-    let item_h = 34.0;
-    let sep_h = 11.0;
+    let item_h = 38.0;
+    let sep_h = 12.0;
     let mut height = padding * 2.0;
     for row in rows {
         height += match row {
@@ -910,19 +912,19 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
                         if let Some(icon) = entry.icon {
                             paint_icon(
                                 &painter,
-                                pos2(rect.min.x + 20.0, rect.center().y),
-                                16.0,
+                                pos2(rect.min.x + 21.0, rect.center().y),
+                                18.0,
                                 icon,
                                 color,
-                                1.2,
+                                1.8,
                             );
-                            text_x = rect.min.x + 36.0;
+                            text_x = rect.min.x + 38.0;
                         }
                         painter.text(
                             pos2(text_x, rect.center().y),
                             Align2::LEFT_CENTER,
                             &entry.label,
-                            FontId::proportional(13.0),
+                            FontId::proportional(14.0),
                             color,
                         );
                         if let Some(hint) = &entry.hint {
@@ -930,7 +932,7 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
                                 pos2(rect.max.x - 10.0, rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 hint,
-                                FontId::proportional(11.0),
+                                FontId::proportional(12.0),
                                 INK3,
                             );
                         }
