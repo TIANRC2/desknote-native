@@ -24,8 +24,9 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 
-/// 新仓库确定后再填写 latest.json 的 HTTPS 地址；未配置时更新功能保持休眠。
-const ENDPOINT: Option<&str> = None;
+const ENDPOINT: Option<&str> = Some(
+    "https://github.com/TIANRC2/desknote-native/releases/latest/download/latest.json",
+);
 const UPDATER_CONFIG: &str = include_str!("../updater.json");
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;

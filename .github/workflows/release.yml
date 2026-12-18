@@ -13,6 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: swatinem/rust-cache@v2
@@ -42,6 +46,28 @@ jobs:
       - name: Build installer
         run: '& "C:\Program Files (x86)\NSIS\makensis.exe" /V2 installer.nsi'
 
+      - name: Sign installer and generate latest.json
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $installer = "target/release/bundle/Desknote_Native_${version}_x64-setup.exe"
+          npx --yes @tauri-apps/cli@2 signer sign --app-version $version $installer
+          $signature = (Get-Content "$installer.sig" -Raw).Trim()
+          $manifest = @{
+            version = $version
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = @{
+              "windows-x86_64-nsis" = @{
+                signature = $signature
+                url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/Desknote_Native_${version}_x64-setup.exe"
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 latest.json
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -49,3 +75,4 @@ jobs:
           files: |
             target/release/bundle/Desknote_Native_*_x64-setup.exe
             target/release/bundle/Desknote_Native_*_x64-portable.zip
+            latest.json
