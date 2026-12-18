@@ -3686,9 +3686,15 @@ impl DesknoteApp {
                     painter.rect_filled(rect, ui::radius(16.0), Color32::from_rgb(255, 214, 10));
                     let fill = rect.width() * state.percent as f32 / 100.0;
                     if fill > 0.0 {
+                        let done = fill >= rect.width();
                         painter.with_clip_rect(rect).rect_filled(
                             Rect::from_min_size(rect.min, vec2(fill, rect.height())),
-                            CornerRadius::ZERO,
+                            CornerRadius {
+                                nw: 16,
+                                sw: 16,
+                                ne: if done { 16 } else { 0 },
+                                se: if done { 16 } else { 0 },
+                            },
                             Color32::from_rgb(232, 174, 0),
                         );
                     }
