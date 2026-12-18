@@ -44,7 +44,13 @@ static READY: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LATEST_TARGET: AtomicU64 = AtomicU64::new(1);
 static PASTE_PENDING: AtomicBool = AtomicBool::new(false);
+static SELF_PASTE_AT: AtomicU64 = AtomicU64::new(0);
 static V_DOWN: AtomicBool = AtomicBool::new(false);
+static APP_V_DOWN: AtomicBool = AtomicBool::new(false);
+static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static LAST_CONTENT: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(Default::default);
 static RECORDS: LazyLock<Mutex<Vec<Record>>> = LazyLock::new(Default::default);
 static EVENTS: LazyLock<Mutex<Vec<AutoAddEvent>>> = LazyLock::new(Default::default);
@@ -138,6 +144,14 @@ pub fn start(ctx: eframe::egui::Context) {
             consume_on_paste();
             if crate::hotkeys::foreground_pid() != std::process::id() {
                 crate::deletepaste::consume_on_global_paste();
+            }
+        }
+        let self_paste_at = SELF_PASTE_AT.load(Ordering::Relaxed);
+        if self_paste_at != 0 {
+            if now_ms().saturating_sub(self_paste_at) <= 500 {
+                wake();
+            } else {
+                SELF_PASTE_AT.store(0, Ordering::Relaxed);
             }
         }
         poll();
@@ -487,10 +501,19 @@ unsafe extern "system" fn paste_hook(
         let up = message == WM_KEYUP || message == WM_SYSKEYUP;
         let vk = info.vkCode;
         let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        // 钩子回调里直接跟踪修饰键，比在某次按键回调中查询异步键状态可靠
+        match vk {
+            0xA2 | 0xA3 | 0x11 => CTRL_DOWN.store(down, Ordering::Relaxed),
+            0xA0 | 0xA1 | 0x10 => SHIFT_DOWN.store(down, Ordering::Relaxed),
+            0xA4 | 0xA5 | 0x12 => ALT_DOWN.store(down, Ordering::Relaxed),
+            0x5B | 0x5C => WIN_DOWN.store(down, Ordering::Relaxed),
+            _ => {}
+        }
+        let ctrl = CTRL_DOWN.load(Ordering::Relaxed);
+        let shift = SHIFT_DOWN.load(Ordering::Relaxed);
+        let alt = ALT_DOWN.load(Ordering::Relaxed);
+        let win = WIN_DOWN.load(Ordering::Relaxed);
         if vk == VK_V.0 as u32 {
-            let ctrl = key_down(VK_CONTROL);
-            let alt = key_down(VK_MENU);
-            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
             if down {
                 let first = !V_DOWN.swap(true, Ordering::SeqCst);
                 if !injected {
@@ -498,8 +521,11 @@ unsafe extern "system" fn paste_hook(
                     if win && !ctrl && !alt {
                         HISTORY_AT.store(now_ms(), Ordering::Relaxed);
                     }
-                    if first && ctrl && !key_down(VK_SHIFT) && !alt && !win {
+                    if first && ctrl && !shift && !alt && !win {
                         PASTE_PENDING.store(true, Ordering::SeqCst);
+                        if crate::hotkeys::foreground_pid() == std::process::id() {
+                            SELF_PASTE_AT.store(now_ms(), Ordering::Relaxed);
+                        }
                     }
                 }
             } else if up {
@@ -508,9 +534,6 @@ unsafe extern "system" fn paste_hook(
         }
         // 打开 Win+V 又取消后紧接着复制/截图：这次变化是新内容，不是历史粘贴
         if down && (vk == VK_C.0 as u32 || vk == VK_SNAPSHOT.0 as u32) && !injected {
-            let ctrl = key_down(VK_CONTROL);
-            let alt = key_down(VK_MENU);
-            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
             if vk == VK_SNAPSHOT.0 as u32 || (ctrl && !alt && !win) {
                 HISTORY_AT.store(0, Ordering::Relaxed);
             }
@@ -526,15 +549,33 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 本应用便笺里刚按下的 Ctrl+V；只有极短时间内的这一次有效。
+pub fn take_self_paste_key() -> bool {
+    let at = SELF_PASTE_AT.swap(0, Ordering::SeqCst);
+    let mut hit = at != 0 && now_ms().saturating_sub(at) <= 500;
+    // 帧内兜底：键盘输入事件即使被 egui-winit 消费也会触发重绘，此时再查一次键状态
+    let v_state = unsafe { GetAsyncKeyState(VK_V.0 as i32) };
+    let v_down = v_state < 0;
+    let was_down = APP_V_DOWN.swap(v_down, Ordering::SeqCst);
+    let ctrl = key_down(VK_CONTROL);
+    let shift = key_down(VK_SHIFT);
+    let alt = key_down(VK_MENU);
+    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+    if v_down && !was_down && ctrl && !shift && !alt && !win {
+        hit = true;
+    }
+    hit
+}
+
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
 // 取走“刚打开过 Win+V”的标记：只对紧接着的一次剪贴板变化生效
 fn take_history() -> bool {
     let now = now_ms();
     let at = HISTORY_AT.swap(0, Ordering::Relaxed);
     at != 0 && now.saturating_sub(at) < 30_000
-}
-
-fn key_down(key: VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
 }
 
 fn just_consumed(hash: u64) -> bool {

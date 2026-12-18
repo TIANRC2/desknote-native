@@ -4,6 +4,8 @@ use std::sync::{LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
 use crate::attachments::AttachmentStore;
 use crate::clipboard::{ClipFile, ClipboardSegment, clip_dir, write_clipboard, write_clipboard_in};
 use crate::hotkeys;
@@ -21,6 +23,26 @@ pub struct HistoryEntry {
     pub files: Vec<ClipFile>,
     pub segments: Vec<ClipboardSegment>,
     pub at: u64,
+}
+
+impl HistoryEntry {
+    /// 没有文字、只有图片或文件的复制，egui 不会产生 Paste 事件。
+    pub fn media_only(&self) -> bool {
+        self.text.is_empty() && (!self.images.is_empty() || !self.files.is_empty())
+    }
+}
+
+fn own_sequence(current: u32, written: u32) -> bool {
+    current != 0 && current == written
+}
+
+/// 系统剪贴板仍是本应用最后写入的内容时，返回对应的原始记录。
+pub fn own_entry() -> Option<HistoryEntry> {
+    let current = unsafe { GetClipboardSequenceNumber() };
+    if !own_sequence(current, crate::clipboard::written_sequence()) {
+        return None;
+    }
+    latest()
 }
 
 static HISTORY: LazyLock<Mutex<Vec<HistoryEntry>>> = LazyLock::new(Default::default);
@@ -402,6 +424,40 @@ mod tests {
         assert_eq!(steps[0].text, "说明A");
         assert_eq!(steps[1].images.len(), 1);
         assert_eq!(steps[3].files.len(), 1);
+    }
+
+    #[test]
+    fn own_sequence_requires_nonzero_match() {
+        assert!(own_sequence(7, 7));
+        assert!(!own_sequence(7, 8));
+        assert!(!own_sequence(0, 0));
+    }
+
+    #[test]
+    fn media_only_detects_pure_media_copy() {
+        let base = HistoryEntry {
+            html: "<p><img src=\"attachment://0123456789abcdef\"></p>".to_string(),
+            text: String::new(),
+            preview: String::new(),
+            images: vec!["attachment://0123456789abcdef".to_string()],
+            files: vec![],
+            segments: vec![],
+            at: 0,
+        };
+        assert!(base.media_only());
+        let mut with_text = base.clone();
+        with_text.text = "说明".to_string();
+        assert!(!with_text.media_only());
+        let mut empty_media = base.clone();
+        empty_media.images.clear();
+        assert!(!empty_media.media_only());
+        let mut files_only = base;
+        files_only.images.clear();
+        files_only.files.push(ClipFile {
+            name: "a.txt".to_string(),
+            file: "0123456789abcdef".to_string(),
+        });
+        assert!(files_only.media_only());
     }
 
     #[test]

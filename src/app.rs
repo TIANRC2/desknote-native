@@ -4287,6 +4287,27 @@ impl DesknoteApp {
                                 !self.selected_media.is_empty() || !self.extra_ranges.is_empty();
                             let can_intercept =
                                 focused || (multi_active && !self.find_open && !self.title_editing);
+                            let can_self_paste = focused
+                                && !self.find_open
+                                && !self.title_editing;
+                            let paste_key = can_self_paste
+                                && crate::autoadd::take_self_paste_key()
+                                && crate::hotkeys::foreground_pid() == std::process::id();
+                            let has_paste_event = ui.ctx().input(|input| {
+                                input
+                                    .events
+                                    .iter()
+                                    .any(|event| matches!(event, Event::Paste(_)))
+                            });
+                            let own_entry = if can_self_paste
+                                && (paste_key || has_paste_event)
+                                && crate::hotkeys::foreground_pid() == std::process::id()
+                            {
+                                crate::history::own_entry()
+                            } else {
+                                None
+                            };
+                            let mut pasted_entry = None;
                             let (want_cut, want_copy, want_delete_multi) = if can_intercept {
                                 ui.ctx().input_mut(|input| {
                                     let mut cut = false;
@@ -4299,6 +4320,10 @@ impl DesknoteApp {
                                         }
                                         Event::Copy if multi_active => {
                                             copy = true;
+                                            false
+                                        }
+                                        Event::Paste(_) if own_entry.is_some() => {
+                                            pasted_entry = own_entry.clone();
                                             false
                                         }
                                         Event::Key { key, pressed: true, .. }
@@ -4330,6 +4355,14 @@ impl DesknoteApp {
                                 self.delete_multi_selection();
                             } else if want_copy {
                                 self.copy_selection_now(ui, true);
+                            }
+                            if let Some(entry) = pasted_entry {
+                                self.paste_history_entry(&entry);
+                            } else if paste_key {
+                                // 纯图片/文件复制没有文字，egui 不会发出 Paste 事件。
+                                if let Some(entry) = own_entry.filter(|entry| entry.media_only()) {
+                                    self.paste_history_entry(&entry);
+                                }
                             }
                             if !input_changed
                                 && !want_cut
