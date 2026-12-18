@@ -2047,6 +2047,7 @@ impl DesknoteApp {
         ui: &mut Ui,
         index: usize,
         width: f32,
+        pad: f32,
         ink: Color32,
         matches: &[FindMatch],
     ) {
@@ -2219,9 +2220,12 @@ impl DesknoteApp {
         }
         };
         let height = galley.size().y.max(line_height);
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
-        let origin = rect.min;
+        // 左右留白也包进段落控件：拖到正文外侧时指针仍算在段落上，选区能到段首/段尾
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(width + 2.0 * pad, height),
+            Sense::click_and_drag(),
+        );
+        let origin = rect.min + egui::vec2(pad, 0.0);
         let last_paragraph = index + 1 >= self.doc.paragraph_count();
         let mark_size = text_size * 0.62;
         let mark_font = FontId::new(mark_size, FontFamily::Monospace);
@@ -4331,23 +4335,17 @@ impl DesknoteApp {
                             48.0
                         };
                         ui.add_space(if collapsed { 12.0 } else { 68.0 });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.add_space(page_pad);
-                            ui.vertical(|ui| {
-                                let width = (full_w - 2.0 * page_pad).max(if collapsed {
-                                    80.0
-                                } else {
-                                    120.0
-                                });
-                                let count = self.doc.paragraph_count();
-                                for index in 0..count {
-                                    self.draw_paragraph(ui, index, width, ink, &matches);
-                                    ui.add_space(if collapsed { 2.0 } else { 4.0 });
-                                }
-                                ui.add_space(if collapsed { 14.0 } else { 64.0 });
-                            });
+                        let inner_w = (full_w - 2.0 * page_pad).max(if collapsed {
+                            80.0
+                        } else {
+                            120.0
                         });
+                        let count = self.doc.paragraph_count();
+                        for index in 0..count {
+                            self.draw_paragraph(ui, index, inner_w, page_pad, ink, &matches);
+                            ui.add_space(if collapsed { 2.0 } else { 4.0 });
+                        }
+                        ui.add_space(if collapsed { 14.0 } else { 64.0 });
                         let additive_overlay = (!overlay_blocked
                             && (ui.input(|input| input.modifiers.ctrl || input.modifiers.command)
                                 || self.marquee.is_some()))
