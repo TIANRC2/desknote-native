@@ -4415,10 +4415,14 @@ impl DesknoteApp {
                             120.0
                         });
                         let count = self.doc.paragraph_count();
+                        // 段落与段内换行行距一致：复制/自动添加的文字用段内换行，手动回车是分段，
+                        // 这里去掉段落间额外空隙，否则两种换行看起来行距不同。
+                        let item_spacing_y = ui.spacing().item_spacing.y;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         for index in 0..count {
                             self.draw_paragraph(ui, index, inner_w, page_pad, ink, &matches);
-                            ui.add_space(if collapsed { 2.0 } else { 4.0 });
                         }
+                        ui.spacing_mut().item_spacing.y = item_spacing_y;
                         ui.add_space(if collapsed { 14.0 } else { 64.0 });
                         let additive_overlay = (!overlay_blocked
                             && (ui.input(|input| input.modifiers.ctrl || input.modifiers.command)
