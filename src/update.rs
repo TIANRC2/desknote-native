@@ -293,8 +293,7 @@ pub fn install() -> Result<(), String> {
     }
     verify_installer_file(&path, &release)?;
     let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
-    let expected_dir = std::env::var_os("LOCALAPPDATA")
-        .map(|dir| PathBuf::from(dir).join("Programs").join("Desknote Native"));
+    let expected_dir = installed_dir();
     let installed = exe
         .parent()
         .zip(expected_dir.as_ref())
@@ -332,6 +331,48 @@ pub fn install() -> Result<(), String> {
         .map_err(|error| format!("启动更新程序失败：{error}"))?;
     let _ = crate::attachments::cleanup_on_exit();
     std::process::exit(0);
+}
+
+/// Reads the directory recorded by the NSIS installer, which may differ from
+/// the default if the user chose another location.
+fn installed_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DesknoteNative");
+    let value = wide("InstallLocation");
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    let len = buffer.iter().position(|ch| *ch == 0).unwrap_or(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
 fn ps_quote(path: &Path) -> String {

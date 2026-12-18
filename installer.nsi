@@ -8,6 +8,7 @@ Unicode true
 Name "${APP_NAME} ${VERSION}"
 OutFile "target\release\bundle\Desknote_Native_${VERSION}_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Desknote Native"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DesknoteNative" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
