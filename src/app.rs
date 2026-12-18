@@ -4729,7 +4729,10 @@ impl NativeApp {
             .map(PathBuf::from)
             .find(|path| path.is_file());
         let icon = window_icon();
-        let root = DesknoteApp::new_window(ctx, initial, true);
+        let mut root = DesknoteApp::new_window(ctx, initial, true);
+        if root.path.is_none() {
+            root.title = next_untitled(&taken_untitled_names(&[]));
+        }
         crate::autoadd::set_target(root.instance_id());
         let panel = crate::panel::ClipboardPanel::new();
         Self {
@@ -4770,9 +4773,23 @@ impl NativeApp {
             builder = builder.with_icon(icon);
         }
         let mut window = DesknoteApp::new_window(ctx, initial, false);
+        if window.path.is_none() {
+            window.title = self.fresh_untitled_title(None);
+        }
         window.focus_pending = true;
         crate::autoadd::set_target(window.instance_id());
         self.windows.push((id, builder, window));
+    }
+
+    fn fresh_untitled_title(&self, skip: Option<usize>) -> String {
+        let open: Vec<String> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != skip)
+            .map(|(_, (_, _, window))| window.title.clone())
+            .collect();
+        next_untitled(&taken_untitled_names(&open))
     }
 
     fn open_note_window(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -5143,17 +5160,21 @@ impl NativeApp {
     fn handle_deleted_notes(&mut self, paths: &[PathBuf]) {
         for path in paths {
             let target = path.to_string_lossy().to_lowercase();
-            for (_, _, window) in &mut self.windows {
-                let same = window
+            for index in 0..self.windows.len() {
+                let same = self.windows[index]
+                    .2
                     .note_path()
                     .is_some_and(|open| open.to_string_lossy().to_lowercase() == target);
                 if !same {
                     continue;
                 }
+                let title = self.fresh_untitled_title(Some(index));
+                let window = &mut self.windows[index].2;
                 let _ = window.store.sync_note(path, "");
                 if window.is_root {
                     // 主窗口不关闭，原地清空成新便笺
                     window.new_note();
+                    window.title = title;
                     window.quit_requested = false;
                 } else {
                     // 其他便笺窗口直接关闭，未保存修改也丢弃（与原版一致）
@@ -6283,6 +6304,37 @@ fn load_save_dir() -> Option<PathBuf> {
     settings::save_dir()
 }
 
+/// 窗口里已有或保存目录里已有的名字；用于新便笺的 Windows 风格重名编号。
+fn taken_untitled_names(open_titles: &[String]) -> Vec<String> {
+    let mut taken = open_titles.to_vec();
+    if let Some(dir) = load_save_dir() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(stem) = path.file_stem() {
+                        taken.push(stem.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    taken
+}
+
+fn next_untitled(taken: &[String]) -> String {
+    let mut title = UNTITLED.to_string();
+    let mut n = 2;
+    while taken
+        .iter()
+        .any(|name| name.to_lowercase() == title.to_lowercase())
+    {
+        title = format!("{UNTITLED} ({n})");
+        n += 1;
+    }
+    title
+}
+
 fn safe_note_name(title: &str) -> String {
     let mut title = title.trim().to_string();
     if title.is_empty() {
@@ -6317,6 +6369,16 @@ fn ensure_html_extension(mut path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_untitled_numbers_duplicates_like_windows() {
+        assert_eq!(next_untitled(&[]), UNTITLED);
+        assert_eq!(next_untitled(&["无标题便笺".to_string()]), "无标题便笺 (2)");
+        assert_eq!(
+            next_untitled(&["无标题便笺".to_string(), "无标题便笺 (2)".to_string()]),
+            "无标题便笺 (3)"
+        );
+    }
 
     #[test]
     fn title_rename_rejects_invalid_chars_and_untitled_stays_clean() {
