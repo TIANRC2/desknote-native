@@ -2079,14 +2079,6 @@ impl DesknoteApp {
             }
             0
         };
-        let mut job = ParagraphJob::new(LayoutJob {
-            wrap: TextWrapping {
-                max_width: width,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let mut media_cells: Vec<(usize, Media)> = Vec::new();
         let preedit_target = self
             .ime
             .as_ref()
@@ -2110,6 +2102,18 @@ impl DesknoteApp {
             .filter(|ime| !ime.text.is_empty())
             .map(|ime| ime.text.clone())
             .unwrap_or_default();
+        // Media atoms cannot be split by egui's line breaker, so re-lay out with a
+        // forced break before any atom that would straddle two rows.
+        let mut forced_breaks: BTreeSet<usize> = BTreeSet::new();
+        let (galley, map, media_cells) = loop {
+        let mut job = ParagraphJob::new(LayoutJob {
+            wrap: TextWrapping {
+                max_width: width,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut media_cells: Vec<(usize, Media)> = Vec::new();
         let mut i = 0;
         while i < cells.len() {
             if let Some((paragraph, offset, _, active)) = preedit_target {
@@ -2126,12 +2130,9 @@ impl DesknoteApp {
                 Cell::Media(media, _) => {
                     media_cells.push((i, media.clone()));
                     let atom_font = 16.0 * scale;
-                    match media {
+                    let (desired_w, height) = match media {
                         Media::Image { .. } => {
-                            let width = (IMAGE_BOX_W + 8.0) * scale;
-                            let height = (IMAGE_BOX_H + 8.0) * scale;
-                            let count = atom_units(ui, width, atom_font);
-                            job.atom(&"M".repeat(count), 1, atom_format(atom_font, height));
+                            ((IMAGE_BOX_W + 8.0) * scale, (IMAGE_BOX_H + 8.0) * scale)
                         }
                         Media::File { name, .. } => {
                             let text_w = ui::text_width(
@@ -2140,12 +2141,16 @@ impl DesknoteApp {
                                 FontId::new(FILE_FONT * scale, FontFamily::Proportional),
                             );
                             let chip_w = (18.0 + 13.0 + 6.0) * scale + text_w.min(280.0 * scale);
-                            let width = chip_w + 6.0 * scale;
-                            let height = (FILE_CHIP_H + 4.0) * scale;
-                            let count = atom_units(ui, width, atom_font);
-                            job.atom(&"M".repeat(count), 1, atom_format(atom_font, height));
+                            (chip_w + 6.0 * scale, (FILE_CHIP_H + 4.0) * scale)
                         }
-                    }
+                    };
+                    let count = atom_units(ui, desired_w, atom_font, width);
+                    let prefix = if forced_breaks.contains(&i) { "\n" } else { "" };
+                    job.atom(
+                        &format!("{prefix}{}", "M".repeat(count)),
+                        1,
+                        atom_format(atom_font, height),
+                    );
                     i += 1;
                 }
                 Cell::Text(_, marks, _) => {
@@ -2197,6 +2202,22 @@ impl DesknoteApp {
         }
         let (job, map) = job.into_parts();
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let mut split = false;
+        for &(offset, _) in &media_cells {
+            if forced_breaks.contains(&offset) {
+                continue;
+            }
+            let start = map.to_galley(offset);
+            let end = map.to_galley(offset + 1);
+            if galley_atom_rows(&galley, start, end) > 1 {
+                forced_breaks.insert(offset);
+                split = true;
+            }
+        }
+        if !split {
+            break (galley, map, media_cells);
+        }
+        };
         let height = galley.size().y.max(line_height);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
@@ -2205,9 +2226,18 @@ impl DesknoteApp {
         let mark_size = text_size * 0.62;
         let mark_font = FontId::new(mark_size, FontFamily::Monospace);
         let mark_color = ui::alpha(ui::INK3, 140);
+        let injected_newlines: BTreeSet<usize> = forced_breaks
+            .iter()
+            .map(|&offset| map.to_galley(offset))
+            .collect();
+        let mut row_chars = 0usize;
         for (row_index, row) in galley.rows.iter().enumerate() {
             let is_last_row = row_index + 1 == galley.rows.len();
-            if !row.ends_with_newline && !(is_last_row && !last_paragraph) {
+            let newline_at = row_chars + row.glyphs.len();
+            row_chars = newline_at + usize::from(row.ends_with_newline);
+            if injected_newlines.contains(&newline_at)
+                || (!row.ends_with_newline && !(is_last_row && !last_paragraph))
+            {
                 continue;
             }
             let (end_x, baseline) = match row.glyphs.last() {
@@ -5439,7 +5469,7 @@ fn push_preedit_atoms(
     }
 }
 
-fn atom_units(ui: &Ui, width: f32, font_size: f32) -> usize {
+fn atom_units(ui: &Ui, width: f32, font_size: f32, max_width: f32) -> usize {
     let m_width = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
@@ -5453,7 +5483,28 @@ fn atom_units(ui: &Ui, width: f32, font_size: f32) -> usize {
     if m_width <= 0.0 {
         return 1;
     }
-    (width / m_width).ceil().max(1.0) as usize
+    let count = (width / m_width).ceil().max(1.0) as usize;
+    let fit = (max_width / m_width).floor() as usize;
+    if fit >= 1 { count.min(fit) } else { count }
+}
+
+/// How many galley rows the character range `start..end` covers.
+fn galley_atom_rows(galley: &egui::Galley, start: usize, end: usize) -> usize {
+    let mut chars = 0usize;
+    let mut rows = 0usize;
+    for placed in &galley.rows {
+        let row_len = placed.glyphs.len();
+        let row_start = chars;
+        let row_end = chars + row_len;
+        if row_len > 0 && row_end > start && row_start < end {
+            rows += 1;
+        }
+        if row_end >= end {
+            break;
+        }
+        chars = row_end + usize::from(placed.ends_with_newline);
+    }
+    rows
 }
 
 fn galley_range_rect(galley: &egui::Galley, start: usize, end: usize) -> Option<Rect> {
