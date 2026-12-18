@@ -13,7 +13,7 @@ use eframe::egui::{
     FontId, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
     StrokeKind, TextEdit, TextFormat, TextureHandle, TextureOptions, Ui, ViewportCommand, vec2,
 };
-use egui::text::CCursor;
+use egui::text::{CCursor, CCursorRange};
 use egui::text_selection::visuals::paint_text_cursor;
 use egui_richedit::{Laid, Mark, OffsetMap, ParagraphJob, Position, RichEdit, Selection};
 
@@ -355,7 +355,6 @@ pub struct DesknoteApp {
     path: Option<PathBuf>,
     title: String,
     saved_html: String,
-    saved_title: String,
     dirty: bool,
     confirm: Option<Pending>,
     message: Option<String>,
@@ -435,7 +434,6 @@ impl DesknoteApp {
             path: None,
             title: UNTITLED.to_string(),
             saved_html,
-            saved_title: UNTITLED.to_string(),
             dirty: false,
             confirm: None,
             message: None,
@@ -845,9 +843,7 @@ impl DesknoteApp {
     }
 
     fn recompute_dirty(&mut self) {
-        self.dirty = self.doc.to_html() != self.saved_html
-            || self.title != self.saved_title
-            || self.has_pending();
+        self.dirty = self.doc.to_html() != self.saved_html || self.has_pending();
     }
 
     fn refresh_find(&mut self) {
@@ -1035,21 +1031,15 @@ impl DesknoteApp {
         }
         self.title_editing = false;
         let draft = self.title_draft.trim();
-        let display: String = draft
+        let display = draft
             .strip_suffix(".html")
             .or_else(|| draft.strip_suffix(".htm"))
             .unwrap_or(draft)
-            .trim()
-            .chars()
-            .map(|c| {
-                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let display = display.trim();
+            .trim();
+        if display.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
+            self.message = Some("标题里不能有 \\ / : * ? \" < > |".to_string());
+            return;
+        }
         if display.is_empty() || display == self.title {
             return;
         }
@@ -1074,11 +1064,10 @@ impl DesknoteApp {
                 self.path = Some(new_path);
             }
             self.title = display.to_string();
-            self.saved_title = self.title.clone();
             self.recompute_dirty();
         } else {
             self.title = display.to_string();
-            self.dirty = true;
+            self.recompute_dirty();
         }
     }
 
@@ -1313,7 +1302,6 @@ impl DesknoteApp {
         self.path = None;
         self.title = UNTITLED.to_string();
         self.saved_html = self.doc.to_html();
-        self.saved_title = self.title.clone();
         self.dirty = false;
         self.message = None;
         self.pending.clear();
@@ -1353,7 +1341,6 @@ impl DesknoteApp {
                     .unwrap_or_else(|| UNTITLED.to_string());
                 self.path = Some(path.to_path_buf());
                 self.saved_html = self.doc.to_html();
-                self.saved_title = self.title.clone();
                 self.dirty = false;
                 self.message = None;
                 self.pending.clear();
@@ -1446,7 +1433,6 @@ impl DesknoteApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| UNTITLED.to_string());
         self.saved_html = content.to_string();
-        self.saved_title = self.title.clone();
         self.dirty = false;
         self.message = Some(match index_error {
             Some(error) => format!("已保存（附件索引更新失败：{error}）"),
@@ -3747,6 +3733,12 @@ impl DesknoteApp {
             if self.title_focus_pending {
                 response.request_focus();
                 self.title_focus_pending = false;
+                let mut state =
+                    TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::select_all_str(&self.title_draft)));
+                state.store(ui.ctx(), response.id);
             }
             if ui.input(|input| input.key_pressed(Key::Escape)) {
                 *title_cancel = true;
@@ -6190,6 +6182,22 @@ fn ensure_html_extension(mut path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_rename_rejects_invalid_chars_and_untitled_stays_clean() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.title_draft = "a/b".to_string();
+        app.title_editing = true;
+        app.commit_title();
+        assert_eq!(app.title, UNTITLED);
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("不能有")));
+        app.title_draft = "新名字".to_string();
+        app.title_editing = true;
+        app.commit_title();
+        assert_eq!(app.title, "新名字");
+        assert!(!app.dirty);
+    }
 
     #[test]
     fn preedit_atoms_split_active_range() {
