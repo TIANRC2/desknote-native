@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
-const WIDTH: f32 = 280.0;
+const WIDTH: f32 = 300.0;
 const HEIGHT: f32 = 40.0;
 const VISIBLE: Duration = Duration::from_millis(2400);
 
@@ -130,7 +130,7 @@ pub fn deferred_ui(ui: &mut Ui) {
         .show(ui, |ui| {
             let rect = ui.max_rect();
             let painter = ui.painter().clone();
-            let text_font = FontId::new(12.0, FontFamily::Name("bold".into()));
+            let text_font = FontId::new(13.5, FontFamily::Name("bold".into()));
             let pad = 12.0;
             let dot = 6.0;
             let gap = 8.0;

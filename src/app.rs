@@ -37,8 +37,8 @@ const TEXT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 25.0;
 const IMAGE_BOX_W: f32 = 200.0;
 const IMAGE_BOX_H: f32 = 128.0;
-const FILE_FONT: f32 = 12.5;
-const FILE_CHIP_H: f32 = 25.0;
+const FILE_FONT: f32 = 13.5;
+const FILE_CHIP_H: f32 = 28.0;
 static NEXT_PASTE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -2140,7 +2140,7 @@ impl DesknoteApp {
                                 name,
                                 FontId::new(FILE_FONT * scale, FontFamily::Proportional),
                             );
-                            let chip_w = (18.0 + 13.0 + 6.0) * scale + text_w.min(280.0 * scale);
+                            let chip_w = (30.0 + 6.0) * scale + text_w.min(280.0 * scale);
                             (chip_w + 6.0 * scale, (FILE_CHIP_H + 4.0) * scale)
                         }
                     };
@@ -2464,8 +2464,8 @@ impl DesknoteApp {
                         box_rect.center(),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(13.0),
-                        Color32::from_gray(110),
+                        FontId::proportional(14.0),
+                        Color32::from_gray(100),
                     );
                 }
                 if selected {
@@ -2516,21 +2516,21 @@ impl DesknoteApp {
                     Stroke::new(1.0, Color32::from_black_alpha(18)),
                     StrokeKind::Inside,
                 );
-                let icon_center = pos2(chip.min.x + 15.5 * scale, chip.center().y);
+                let icon_center = pos2(chip.min.x + 17.0 * scale, chip.center().y);
                 ui::paint_icon(
                     painter,
                     icon_center,
-                    13.0 * scale,
+                    15.0 * scale,
                     if progress.is_some() { Icon::Clock } else { Icon::File },
-                    ui::alpha(ui::INK, 115),
-                    1.3,
+                    ui::alpha(ui::INK, 140),
+                    1.8,
                 );
-                let text_x = chip.min.x + 28.0 * scale;
+                let text_x = chip.min.x + 30.0 * scale;
                 let percent = progress.map(|ratio| format!("{}%", (ratio.clamp(0.0, 1.0) * 100.0).round() as i32));
                 let percent_w = percent
                     .as_ref()
                     .map(|label| {
-                        ui::text_width(ui, label, FontId::proportional(11.0 * scale)) + 6.0 * scale
+                        ui::text_width(ui, label, FontId::proportional(12.0 * scale)) + 6.0 * scale
                     })
                     .unwrap_or(0.0);
                 let max_width = (chip.max.x - 9.0 * scale - percent_w - text_x).max(8.0);
@@ -2548,7 +2548,7 @@ impl DesknoteApp {
                         pos2(chip.max.x - 8.0 * scale, chip.center().y),
                         Align2::RIGHT_CENTER,
                         label,
-                        FontId::proportional(11.0 * scale),
+                        FontId::proportional(12.0 * scale),
                         ui::ACCENT,
                     );
                 }
@@ -2951,7 +2951,7 @@ impl DesknoteApp {
                                             field.center(),
                                             Align2::CENTER_CENTER,
                                             "按下快捷键…",
-                                            FontId::proportional(11.5),
+                                            FontId::proportional(12.5),
                                             ui::ACCENT,
                                         );
                                     } else {
@@ -3248,7 +3248,7 @@ impl DesknoteApp {
                                     let button_w = (ui::text_width(
                                         ui,
                                         &update_label,
-                                        FontId::proportional(13.0),
+                                        FontId::proportional(14.0),
                                     ) + 30.0)
                                         .max(84.0);
                                     let button_rect = Rect::from_min_size(
@@ -3280,7 +3280,7 @@ impl DesknoteApp {
                                         pos2(button_rect.min.x - 12.0, row.center().y),
                                         Align2::RIGHT_CENTER,
                                         env!("CARGO_PKG_VERSION"),
-                                        FontId::proportional(13.0),
+                                        FontId::proportional(14.0),
                                         ui::INK2,
                                     );
                                     if let Some(error) = &update_state.error {
@@ -3300,7 +3300,7 @@ impl DesknoteApp {
                                         pos2(row.max.x, row.center().y),
                                         Align2::RIGHT_CENTER,
                                         env!("CARGO_PKG_VERSION"),
-                                        FontId::proportional(13.0),
+                                        FontId::proportional(14.0),
                                         ui::INK2,
                                     );
                                 }
@@ -3641,7 +3641,7 @@ impl DesknoteApp {
                 }
                 update::Phase::Downloading => {
                     let label = format!("下载中：{}%", state.percent);
-                    let font = FontId::proportional(12.5);
+                    let font = FontId::proportional(13.5);
                     let width = (ui::text_width(ui, &label, font.clone()) + 28.0).max(132.0);
                     let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
                     let painter = ui.painter().clone();
@@ -3666,7 +3666,7 @@ impl DesknoteApp {
                 }
                 update::Phase::Ready => {
                     let label = "重启以更新";
-                    let font = FontId::proportional(13.0);
+                    let font = FontId::proportional(14.0);
                     let width = (ui::text_width(ui, label, font) + 28.0).max(132.0);
                     let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
                     if ui::pill_button(
@@ -3689,8 +3689,8 @@ impl DesknoteApp {
             self.install_request = true;
         }
         if clicked_available {
-            const MENU_W: f32 = 160.0;
-            const MENU_H: f32 = 125.0;
+            const MENU_W: f32 = 168.0;
+            const MENU_H: f32 = 138.0;
             let button = area.inner;
             self.popup = Some(PopupState {
                 pos: pos2(button.max.x - MENU_W, button.min.y - 6.0 - MENU_H),
@@ -3770,9 +3770,9 @@ impl DesknoteApp {
 
         // Title slot
         let subtitle = self.dirty.then_some("未保存");
-        let bold_font = FontId::new(15.0, FontFamily::Name("bold".into()));
+        let bold_font = FontId::new(16.0, FontFamily::Name("bold".into()));
         let title_natural = if self.title_editing {
-            190.0
+            210.0
         } else {
             ui::text_width(ui, &self.title, bold_font.clone()) + 8.0
         };
@@ -3782,8 +3782,8 @@ impl DesknoteApp {
         let slot = Rect::from_min_size(pos2(x, top), egui::vec2(title_w, h));
         if self.title_editing {
             let input_rect = Rect::from_min_size(
-                pos2(slot.min.x, slot.center().y - 12.0),
-                egui::vec2(title_w.min(200.0), 24.0),
+                pos2(slot.min.x, slot.center().y - 13.0),
+                egui::vec2(title_w.min(220.0), 26.0),
             );
             painter.rect_filled(input_rect, CornerRadius::same(6), ui::alpha(ui::INK, 15));
             let response = ui.put(
@@ -3847,7 +3847,7 @@ impl DesknoteApp {
                     pos2(slot.min.x + 4.0, sub_y),
                     Align2::LEFT_CENTER,
                     sub,
-                    FontId::proportional(11.0),
+                    FontId::proportional(12.0),
                     ui::INK2,
                 );
             }
@@ -4446,8 +4446,8 @@ impl DesknoteApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&selection_label)
-                                        .size(11.5)
-                                        .color(Color32::from_rgba_unmultiplied(0, 0, 0, 153)),
+                                        .size(12.5)
+                                        .color(Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
@@ -4467,7 +4467,7 @@ impl DesknoteApp {
                             .corner_radius(CornerRadius::same(13))
                             .inner_margin(egui::Margin::symmetric(12, 6))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(message).size(12.0).color(Color32::WHITE));
+                                ui.label(RichText::new(message).size(13.5).color(Color32::WHITE));
                             });
                     });
                 let elapsed = now - self.message_time;
@@ -5328,7 +5328,7 @@ fn settings_title(ui: &mut Ui, width: f32, text: &str) {
         pos2(rect.min.x, rect.min.y + 12.0),
         Align2::LEFT_CENTER,
         text,
-        FontId::new(12.0, FontFamily::Name("bold".into())),
+        FontId::new(13.0, FontFamily::Name("bold".into())),
         ui::INK2,
     );
 }
@@ -5357,14 +5357,14 @@ fn settings_row(
             pos2(rect.min.x, rect.center().y - 7.0),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.0),
+            FontId::proportional(14.0),
             ui::INK,
         );
         painter.text(
             pos2(rect.min.x, rect.center().y + 9.0),
             Align2::LEFT_CENTER,
             hint,
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             ui::INK3,
         );
     } else {
@@ -5372,7 +5372,7 @@ fn settings_row(
             pos2(rect.min.x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.0),
+            FontId::proportional(14.0),
             ui::INK,
         );
     }
@@ -5386,7 +5386,7 @@ fn settings_note(ui: &mut Ui, width: f32, text: &str) {
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(ui::INK2)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(ui::INK2)).wrap());
         },
     );
 }
@@ -5401,7 +5401,7 @@ fn settings_error(ui: &mut Ui, width: f32, text: &str) {
             ui.add(
                 egui::Label::new(
                     RichText::new(text)
-                        .size(11.5)
+                        .size(12.5)
                         .color(Color32::from_rgb(0xc0, 0x39, 0x2b)),
                 )
                 .wrap(),
@@ -5412,22 +5412,22 @@ fn settings_error(ui: &mut Ui, width: f32, text: &str) {
 
 fn settings_path(ui: &mut Ui, width: f32, label: &str, path: &str) {
     ui.add_space(8.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), Sense::hover());
     let painter = ui.painter().clone();
     painter.text(
         pos2(rect.min.x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(11.0, FontFamily::Name("bold".into())),
+        FontId::new(12.0, FontFamily::Name("bold".into())),
         ui::INK2,
     );
-    let label_w = ui::text_width(ui, label, FontId::new(11.0, FontFamily::Name("bold".into())));
+    let label_w = ui::text_width(ui, label, FontId::new(12.0, FontFamily::Name("bold".into())));
     let max_w = (width - label_w - 6.0).max(20.0);
     let galley = fit_text(
         &painter,
         path,
         max_w,
-        FontId::proportional(11.0),
+        FontId::proportional(12.0),
         ui::INK3,
     );
     painter.galley(
@@ -5693,16 +5693,16 @@ fn paint_viewer_tool_icon(
     let s = size / 16.0;
     let p = |x: f32, y: f32| pos2(center.x + (x - 8.0) * s, center.y + (y - 8.0) * s);
     match tool {
-        Tool::Pen => ui::paint_icon(painter, center, size, Icon::Pencil, color, 1.5),
-        Tool::Rect => ui::paint_icon(painter, center, size, Icon::Rect, color, 1.5),
-        Tool::Ellipse => ui::paint_icon(painter, center, size, Icon::Ellipse, color, 1.5),
-        Tool::Arrow => ui::paint_icon(painter, center, size, Icon::Arrow, color, 1.5),
+        Tool::Pen => ui::paint_icon(painter, center, size, Icon::Pencil, color, 1.9),
+        Tool::Rect => ui::paint_icon(painter, center, size, Icon::Rect, color, 1.9),
+        Tool::Ellipse => ui::paint_icon(painter, center, size, Icon::Ellipse, color, 1.9),
+        Tool::Arrow => ui::paint_icon(painter, center, size, Icon::Arrow, color, 1.9),
         Tool::Highlighter => {
-            painter.line_segment([p(3.0, 13.0), p(5.8, 5.4)], Stroke::new(1.9, color));
-            painter.line_segment([p(6.9, 4.8), p(11.2, 12.0)], Stroke::new(1.9, color));
+            painter.line_segment([p(3.0, 13.0), p(5.8, 5.4)], Stroke::new(2.2, color));
+            painter.line_segment([p(6.9, 4.8), p(11.2, 12.0)], Stroke::new(2.2, color));
             painter.line_segment(
                 [p(5.8, 5.4), p(6.9, 4.8)],
-                Stroke::new(1.4, color),
+                Stroke::new(1.7, color),
             );
             painter.line_segment(
                 [p(2.4, 14.0), p(13.2, 14.0)],
@@ -5714,17 +5714,17 @@ fn paint_viewer_tool_icon(
             let b = p(10.0, 4.4);
             let c = p(12.8, 6.8);
             let d = p(6.2, 13.4);
-            let stroke = Stroke::new(1.5, color);
+            let stroke = Stroke::new(1.9, color);
             painter.line_segment([a, b], stroke);
             painter.line_segment([b, c], stroke);
             painter.line_segment([c, d], stroke);
             painter.line_segment([d, a], stroke);
-            painter.line_segment([p(6.4, 8.2), p(9.2, 10.4)], Stroke::new(1.2, color));
+            painter.line_segment([p(6.4, 8.2), p(9.2, 10.4)], Stroke::new(1.6, color));
         }
         Tool::Text => {
-            painter.line_segment([p(3.4, 4.4), p(12.6, 4.4)], Stroke::new(1.8, color));
-            painter.line_segment([p(8.0, 4.4), p(8.0, 13.4)], Stroke::new(1.8, color));
-            painter.line_segment([p(6.0, 13.4), p(10.0, 13.4)], Stroke::new(1.4, color));
+            painter.line_segment([p(3.4, 4.4), p(12.6, 4.4)], Stroke::new(2.1, color));
+            painter.line_segment([p(8.0, 4.4), p(8.0, 13.4)], Stroke::new(2.1, color));
+            painter.line_segment([p(6.0, 13.4), p(10.0, 13.4)], Stroke::new(1.7, color));
         }
     }
 }
@@ -6023,7 +6023,7 @@ fn draw_viewer_dock(
             }
             let rect = Rect::from_min_size(pos2(x, top), vec2(tool_w, tool_h));
             draw_viewer_tool_button(
-                ui, painter, owner, index, rect, viewer, *tool, label, 22.0, 11.0,
+                ui, painter, owner, index, rect, viewer, *tool, label, 24.0, 12.0,
             );
             x += tool_w;
         }
@@ -6070,7 +6070,7 @@ fn draw_viewer_dock(
                 pos2(x, cy - action_h / 2.0),
                 vec2(action_w, action_h),
             );
-            draw_viewer_action_button(ui, painter, owner, index, rect, label, 13.0, viewer);
+            draw_viewer_action_button(ui, painter, owner, index, rect, label, 14.0, viewer);
             x += action_w;
         }
     } else {
@@ -6091,7 +6091,7 @@ fn draw_viewer_dock(
             }
             let rect = Rect::from_min_size(pos2(x, top), vec2(tool_w, tool_h));
             draw_viewer_tool_button(
-                ui, painter, owner, index, rect, viewer, *tool, label, 22.0, 11.0,
+                ui, painter, owner, index, rect, viewer, *tool, label, 24.0, 12.0,
             );
             x += tool_w;
         }
@@ -6137,7 +6137,7 @@ fn draw_viewer_dock(
                 pos2(ax, row2_y - action_h / 2.0),
                 vec2(action_w, action_h),
             );
-            draw_viewer_action_button(ui, painter, owner, index, rect, label, 12.5, viewer);
+            draw_viewer_action_button(ui, painter, owner, index, rect, label, 13.5, viewer);
             ax += action_w;
         }
     }
