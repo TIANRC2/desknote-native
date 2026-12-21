@@ -5,7 +5,7 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
@@ -22,7 +22,6 @@ use crate::attachments::{
     link_media, media_from_color_image, open_attachment_file, prepare_import,
     spawn_background_imports, AttachmentEvent, AttachmentStore,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 use crate::document::{
     canonical_range, exclude_range, merge_ranges, range_contains, Cell, FindMatch, Marks, Media,
     NoteDoc,
@@ -126,10 +125,76 @@ struct TextDraft {
     focus_pending: bool,
 }
 
+/// 查看器关闭期间后台截取底层界面并做静态模糊，缓存起来供打开时立即使用。
+static VIEWER_BG_CAPTURE: LazyLock<Mutex<Option<(u64, egui::ColorImage)>>> = LazyLock::new(Default::default);
+
+/// 每 STEP 个物理像素只取中心一个采样点，再在小图上做一轮轻量盒式模糊；
+/// 真正铺满全屏的平滑插值交给 GPU 线性过滤，CPU 只处理一两万个点。
+fn blur_color_image(image: &egui::ColorImage) -> egui::ColorImage {
+    const STEP: usize = 16;
+    const RADIUS: usize = 2;
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return image.clone();
+    }
+    let sw = w.div_ceil(STEP);
+    let sh = h.div_ceil(STEP);
+    let mut buf = vec![[0f32; 3]; sw * sh];
+    for sy in 0..sh {
+        let y = (sy * STEP + STEP / 2).min(h - 1);
+        for sx in 0..sw {
+            let x = (sx * STEP + STEP / 2).min(w - 1);
+            let p = image.pixels[y * w + x];
+            buf[sy * sw + sx] = [p.r() as f32, p.g() as f32, p.b() as f32];
+        }
+    }
+    let mut temp = vec![[0f32; 3]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut sum = [0f32; 3];
+            let mut n = 0.0f32;
+            for dx in x.saturating_sub(RADIUS)..=(x + RADIUS).min(sw - 1) {
+                let p = buf[y * sw + dx];
+                for c in 0..3 {
+                    sum[c] += p[c];
+                }
+                n += 1.0;
+            }
+            temp[y * sw + x] = [sum[0] / n, sum[1] / n, sum[2] / n];
+        }
+    }
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut sum = [0f32; 3];
+            let mut n = 0.0f32;
+            for dy in y.saturating_sub(RADIUS)..=(y + RADIUS).min(sh - 1) {
+                let p = temp[dy * sw + x];
+                for c in 0..3 {
+                    sum[c] += p[c];
+                }
+                n += 1.0;
+            }
+            buf[y * sw + x] = [sum[0] / n, sum[1] / n, sum[2] / n];
+        }
+    }
+    let pixels = buf
+        .into_iter()
+        .map(|rgb| {
+            Color32::from_rgb(
+                rgb[0].round().clamp(0.0, 255.0) as u8,
+                rgb[1].round().clamp(0.0, 255.0) as u8,
+                rgb[2].round().clamp(0.0, 255.0) as u8,
+            )
+        })
+        .collect();
+    egui::ColorImage::new([sw, sh], pixels)
+}
+
 struct ViewerState {
     sources: Vec<(String, String, usize, usize)>,
     index: usize,
     texture: Option<TextureHandle>,
+    background: Option<TextureHandle>,
     failed: bool,
     zoom: f32,
     pan: egui::Vec2,
@@ -154,6 +219,7 @@ impl ViewerState {
             sources,
             index,
             texture: None,
+            background: None,
             failed: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
@@ -417,6 +483,10 @@ pub struct DesknoteApp {
     pending: HashMap<String, f32>,
     pending_failed: bool,
     save_wait: Option<SaveWait>,
+    blur_cache: Option<TextureHandle>,
+    blur_requested_at: Option<f64>,
+    blur_stale: bool,
+    blur_changed_at: Option<f64>,
     ctx: egui::Context,
 }
 
@@ -444,6 +514,10 @@ impl DesknoteApp {
             store: AttachmentStore::load(),
             textures: HashMap::new(),
             viewer: None,
+            blur_cache: None,
+            blur_requested_at: None,
+            blur_stale: true,
+            blur_changed_at: None,
             new_window_request: false,
             open_overview_request: false,
             should_close: false,
@@ -846,6 +920,9 @@ impl DesknoteApp {
     }
 
     fn recompute_dirty(&mut self) {
+        self.blur_stale = true;
+        self.blur_changed_at = Some(self.ctx.input(|input| input.time));
+
         self.dirty = self.doc.to_html() != self.saved_html || self.has_pending();
     }
 
@@ -1604,7 +1681,9 @@ impl DesknoteApp {
             })
             .or_else(|| sources.iter().position(|(candidate, _, _, _)| candidate == src))
             .unwrap_or(0);
-        self.viewer = Some(ViewerState::new(sources, index));
+        let mut viewer = ViewerState::new(sources, index);
+        viewer.background = self.blur_cache.clone();
+        self.viewer = Some(viewer);
     }
 
     fn save_annotated_image(
@@ -1620,6 +1699,55 @@ impl DesknoteApp {
         let png = crate::annotate::encode_png(&image)?;
         let key = self.store.import_bytes(&png)?;
         Ok(format!("attachment://{key}"))
+    }
+
+    /// 取走本窗口后台截图的模糊结果；查看器关闭时按需（启动/内容变更后防抖）重新截一张。
+    fn poll_blur_capture(&mut self, ctx: &egui::Context) {
+        let incoming = VIEWER_BG_CAPTURE.lock().unwrap().take();
+        if let Some((id, image)) = incoming {
+            if id == self.instance_id {
+                self.blur_requested_at = None;
+                self.blur_cache = Some(ctx.load_texture(
+                    format!("blur-cache-{}", self.instance_id),
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+                self.blur_stale = false;
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.background = self.blur_cache.clone();
+                }
+            } else {
+                let mut slot = VIEWER_BG_CAPTURE.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some((id, image));
+                }
+            }
+        }
+        let now = ctx.input(|input| input.time);
+        if let Some(requested) = self.blur_requested_at {
+            if now - requested > 0.8 {
+                self.blur_requested_at = None;
+            }
+        }
+        if self.viewer.is_none()
+            && (self.blur_cache.is_none() || self.blur_stale)
+            && self.blur_requested_at.is_none()
+        {
+            let changed_at = self.blur_changed_at.unwrap_or(0.0);
+            if self.blur_stale && self.blur_cache.is_some() && now - changed_at < 0.3 {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            self.blur_requested_at = Some(now);
+            let id = self.instance_id;
+            let repaint_ctx = ctx.clone();
+            let callback = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let blurred = blur_color_image(&image);
+                *VIEWER_BG_CAPTURE.lock().unwrap() = Some((id, blurred));
+                repaint_ctx.request_repaint();
+            });
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(callback));
+        }
     }
 
     fn show_viewer(&mut self, ui: &mut Ui) {
@@ -1691,7 +1819,17 @@ impl DesknoteApp {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
                 let painter = ui.painter().clone();
-                painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(184));
+                if let Some(background) = viewer.background.as_ref() {
+                    painter.image(
+                        background.id(),
+                        screen,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                } else {
+                    painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(184));
+                }
                 let response = ui.interact(
                     screen,
                     Id::unique(("viewer-canvas", self.instance_id)),
@@ -1747,6 +1885,28 @@ impl DesknoteApp {
                     let size = egui::vec2(tw as f32 * scale, th as f32 * scale);
                     Some(Rect::from_center_size(content_area.center() + viewer.pan, size))
                 });
+                // 点击图片以外的空白区域关闭查看器（标注编辑中或菜单打开时不触发）
+                if !viewer.editing
+                    && viewer.menu.is_none()
+                    && response.clicked()
+                    && !response.double_clicked()
+                {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let top = screen.min.y + 14.0;
+                        let edit_rect = Rect::from_min_size(
+                            pos2(screen.min.x + 16.0, top),
+                            egui::vec2(36.0, 36.0),
+                        );
+                        let close_rect = Rect::from_min_size(
+                            pos2(screen.max.x - 16.0 - 36.0, top),
+                            egui::vec2(36.0, 36.0),
+                        );
+                        let on_image = image_rect.is_some_and(|rect| rect.contains(pos));
+                        if !on_image && !edit_rect.contains(pos) && !close_rect.contains(pos) {
+                            close = true;
+                        }
+                    }
+                }
                 if let (Some(texture), Some(rect)) = (&viewer.texture, image_rect) {
                     painter.image(
                         texture.id(),
@@ -1995,7 +2155,7 @@ impl DesknoteApp {
         if let Some(menu_pos) = viewer.menu.take() {
             let rows = [ui::MenuRow::Item(ui::MenuEntry {
                 label: "复制图片".to_string(),
-                hint: Some("Ctrl+C".to_string()),
+                hint: Some(crate::hotkeys::ctrl_label("C")),
                 icon: None,
                 destructive: false,
                 enabled: true,
@@ -2681,6 +2841,7 @@ impl DesknoteApp {
     }
 
     fn run_action(&mut self, ui: &Ui, action: Action) {
+        self.popup = None;
         match action {
             Action::NewWindow => {
                 self.new_window_request = true;
@@ -2970,48 +3131,13 @@ impl DesknoteApp {
                                         pos2(row.max.x - 156.0, row.center().y - 15.0),
                                         egui::vec2(156.0, 30.0),
                                     );
-                                    let response = ui.interact(
-                                        field,
+                                    let response = ui::hotkey_button(
+                                        ui,
                                         Id::unique(("hotkey-field", self.instance_id, index)),
-                                        Sense::click(),
+                                        field,
+                                        &values[index],
+                                        recording == Some(index),
                                     );
-                                    let p = ui.painter().clone();
-                                    if recording == Some(index) {
-                                        p.rect_filled(field, ui::radius(8.0), ui::field());
-                                        p.rect_stroke(
-                                            field.expand(2.5),
-                                            ui::radius(10.0),
-                                            Stroke::new(2.0, ui::alpha(ui::accent(), 60)),
-                                            StrokeKind::Middle,
-                                        );
-                                        p.rect_stroke(
-                                            field,
-                                            ui::radius(8.0),
-                                            Stroke::new(1.0, ui::accent()),
-                                            StrokeKind::Inside,
-                                        );
-                                        p.text(
-                                            field.center(),
-                                            Align2::CENTER_CENTER,
-                                            "按下快捷键…",
-                                            FontId::proportional(12.5),
-                                            ui::accent(),
-                                        );
-                                    } else {
-                                        p.rect_filled(field, ui::radius(8.0), ui::field());
-                                        p.rect_stroke(
-                                            field,
-                                            ui::radius(8.0),
-                                            Stroke::new(1.0, ui::hair()),
-                                            StrokeKind::Inside,
-                                        );
-                                        ui::paint_keycaps(
-                                            &p,
-                                            ui,
-                                            field.shrink2(egui::vec2(10.0, 0.0)),
-                                            &values[index],
-                                        );
-                                    }
                                     if response.clicked() {
                                         start_recording = Some(index);
                                     }
@@ -3019,7 +3145,11 @@ impl DesknoteApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                 }
-                                settings_note(ui, content_w, "点击后按下新的组合，至少带 Ctrl、Alt、Shift 或 Win。");
+                                if cfg!(target_os = "macos") {
+                                    settings_note(ui, content_w, "点击后按下新的组合，至少带 ⌘、⌥、⇧ 或 Ctrl。");
+                                } else {
+                                    settings_note(ui, content_w, "点击后按下新的组合，至少带 Ctrl、Alt、Shift 或 Win。");
+                                }
 
                                 ui.add_space(22.0);
                                 settings_title(ui, content_w, "窗口");
@@ -3291,6 +3421,69 @@ impl DesknoteApp {
                                 }
                                 if let Some(error) = &self.settings_error {
                                     settings_error(ui, content_w, error);
+                                }
+
+
+                                #[cfg(target_os = "macos")]
+                                {
+                                    ui.add_space(22.0);
+                                    settings_title(ui, content_w, "权限");
+                                    let ax = settings::accessibility_trusted();
+                                    let row = settings_row(
+                                        ui,
+                                        content_w,
+                                        46.0,
+                                        true,
+                                        "辅助功能",
+                                        (!ax).then_some("用于投递粘贴、剪贴栏定位输入光标"),
+                                    );
+                                    if !ax {
+                                        let rect = Rect::from_min_size(
+                                            pos2(row.max.x - 76.0, row.center().y - 16.0),
+                                            egui::vec2(76.0, 32.0),
+                                        );
+                                        if ui::pill_button(
+                                            ui,
+                                            Id::unique(("set-ax-open", self.instance_id)),
+                                            rect,
+                                            "去授权",
+                                            PillStyle::Glass,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            settings::open_accessibility_settings();
+                                        }
+                                    }
+                                    let im = settings::input_monitoring_trusted();
+                                    let row = settings_row(
+                                        ui,
+                                        content_w,
+                                        46.0,
+                                        false,
+                                        "输入监控",
+                                        (!im).then_some("用于检测 Ctrl+V，以启用「用后即移除」"),
+                                    );
+                                    if !im {
+                                        let rect = Rect::from_min_size(
+                                            pos2(row.max.x - 76.0, row.center().y - 16.0),
+                                            egui::vec2(76.0, 32.0),
+                                        );
+                                        if ui::pill_button(
+                                            ui,
+                                            Id::unique(("set-im-open", self.instance_id)),
+                                            rect,
+                                            "去授权",
+                                            PillStyle::Glass,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            settings::request_input_monitoring();
+                                            settings::open_input_monitoring_settings();
+                                        }
+                                    }
+                                    settings_note(ui, content_w, "本机自用构建没有开发者签名，重新编译后系统可能把授权当成新应用，需要在系统设置里重新勾选。");
                                 }
 
                                 ui.add_space(22.0);
@@ -3786,6 +3979,11 @@ impl DesknoteApp {
         title_commit: &mut bool,
         title_cancel: &mut bool,
     ) {
+        // 图片查看器 / 设置 / 确认弹窗遮住整窗时，原生控件悬浮在 egui 画面之上会漏出来：
+        // 此时整条工具栏既不注册原生控件也不画 egui 兜底。弹出菜单时 interactive 仍为 true。
+        if crate::native::ENABLED && !interactive {
+            return;
+        }
         let now = ui.input(|input| input.time);
         let painter = ui.painter().clone();
         let top = screen.min.y + 14.0;
@@ -3820,7 +4018,7 @@ impl DesknoteApp {
 
         // 打开 / 保存 / 全部便笺
         let group_rect = Rect::from_min_size(pos2(x, top), egui::vec2(124.0, h));
-        ui::paint_group(&painter, group_rect);
+        ui::paint_group(ui, &painter, group_rect);
         let group_items = [
             (Icon::Folder, Action::Open),
             (Icon::Save, Action::Save),
@@ -4287,6 +4485,11 @@ impl DesknoteApp {
             || self.delete_confirm
             || self.viewer.is_some()
             || self.popup.is_some();
+        // 弹出菜单时工具栏仍保持正常可用外观（原生按钮禁用态会变得很透）；弹窗/查看器才禁用
+        let toolbar_blocked = self.settings_open
+            || self.confirm.is_some()
+            || self.delete_confirm
+            || self.viewer.is_some();
         if self.collapsed {
             let grip = Rect::from_min_size(screen.min, egui::vec2(screen.width(), 12.0));
             let response = ui.interact(
@@ -4498,7 +4701,7 @@ impl DesknoteApp {
                         self.show_topbar(
                             ui,
                             screen,
-                            !overlay_blocked,
+                            !toolbar_blocked,
                             &mut actions,
                             &mut title_commit,
                             &mut title_cancel,
@@ -4627,14 +4830,14 @@ impl DesknoteApp {
                     vec![
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "剪切".to_string(),
-                            hint: Some("Ctrl+X".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("X")),
                             icon: None,
                             destructive: false,
                             enabled: has_selection,
                         }),
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "复制".to_string(),
-                            hint: Some("Ctrl+C".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("C")),
                             icon: None,
                             destructive: false,
                             enabled: has_selection,
@@ -4642,7 +4845,7 @@ impl DesknoteApp {
                         ui::MenuRow::Separator,
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "全选".to_string(),
-                            hint: Some("Ctrl+A".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("A")),
                             icon: None,
                             destructive: false,
                             enabled: true,
@@ -4689,14 +4892,14 @@ impl DesknoteApp {
                         ui::MenuRow::Separator,
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "剪切".to_string(),
-                            hint: Some("Ctrl+X".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("X")),
                             icon: None,
                             destructive: false,
                             enabled: has_selection,
                         }),
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "复制".to_string(),
-                            hint: Some("Ctrl+C".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("C")),
                             icon: None,
                             destructive: false,
                             enabled: has_selection,
@@ -4704,7 +4907,7 @@ impl DesknoteApp {
                         ui::MenuRow::Separator,
                         ui::MenuRow::Item(ui::MenuEntry {
                             label: "全选".to_string(),
-                            hint: Some("Ctrl+A".to_string()),
+                            hint: Some(crate::hotkeys::ctrl_label("A")),
                             icon: None,
                             destructive: false,
                             enabled: true,
@@ -4764,6 +4967,8 @@ impl DesknoteApp {
         self.show_settings(ui);
         self.show_confirm(ui);
         self.show_delete_confirm(ui);
+        let ui_ctx = ui.ctx().clone();
+        self.poll_blur_capture(&ui_ctx);
         if self.viewer.is_some() {
             self.show_viewer(ui);
         }
@@ -4850,7 +5055,7 @@ impl NativeApp {
             .with_inner_size([1040.0, 860.0])
             .with_min_inner_size([640.0, 480.0])
             .with_title("Desknote Native")
-            .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
+                .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
         if let Some(icon) = self.icon.clone() {
             builder = builder.with_icon(icon);
         }
@@ -5218,10 +5423,12 @@ impl NativeApp {
         };
         let mut closed = false;
         let actions = ctx.show_viewport_immediate(id, builder.clone(), |ui, _| {
+            crate::native::begin(ui.ctx(), None);
             let actions = overview.ui(ui);
             if overview.should_close() {
                 closed = true;
             }
+            crate::native::end();
             actions
         });
         if !closed {
@@ -5347,8 +5554,9 @@ impl eframe::App for NativeApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::native::begin(&ctx, Some(frame));
         crate::theme::sync(&ctx);
         self.ensure_tray(&ctx);
         let mut spawn = usize::from(self.pending_tray_spawn);
@@ -5376,6 +5584,7 @@ impl eframe::App for NativeApp {
             let window = &mut self.windows[index].2;
             window.focus_pending = false;
             ctx.show_viewport_immediate(id, builder, |ui, _| {
+                crate::native::begin(ui.ctx(), None);
                 window.ui_window(ui);
                 if focus {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
@@ -5383,6 +5592,7 @@ impl eframe::App for NativeApp {
                 if window.should_close {
                     closed = true;
                 }
+                crate::native::end();
             });
             if window.take_new_window_request() {
                 spawn += 1;
@@ -5428,12 +5638,17 @@ impl eframe::App for NativeApp {
         }
         self.show_overview(&ctx);
         // 剪贴栏只在显示时创建窗口，隐藏时让 egui 关闭它，省掉常驻的隐藏窗口。
-        if self.panel.shown {
+        // macOS 的剪贴栏是自己创建的 AppKit NSPanel，不需要 egui 视口。
+        if self.panel.shown && !crate::panel::NATIVE_WINDOW {
             let position = Some(self.panel.position());
             ctx.show_viewport_deferred(
                 crate::panel::viewport_id(),
                 crate::panel::builder(true, position),
-                |ui, _| crate::panel::deferred_ui(ui),
+                |ui, _| {
+                    crate::native::begin(ui.ctx(), None);
+                    crate::panel::deferred_ui(ui);
+                    crate::native::end();
+                },
             );
         }
         // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
@@ -5443,9 +5658,18 @@ impl eframe::App for NativeApp {
         if crate::hud::is_visible() {
             crate::hud::deferred(&ctx);
         }
+        crate::native::end();
     }
 
+    #[cfg(target_os = "windows")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(error) = crate::attachments::cleanup_on_exit() {
+            eprintln!("附件清理失败: {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self) {
         if let Err(error) = crate::attachments::cleanup_on_exit() {
             eprintln!("附件清理失败: {error}");
         }
@@ -6288,10 +6512,17 @@ fn draw_viewer_dock(
     }
 }
 
+#[cfg(target_os = "windows")]
 fn win_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
     unsafe {
         GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win_pressed() -> bool {
+    false
 }
 
 fn combo_name(
@@ -6348,7 +6579,7 @@ fn setup_fonts(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
 
-    if let Some(font) = map_font(r"C:\Windows\Fonts\msyh.ttc") {
+    if let Some(font) = regular_font() {
         fonts.font_data.insert("msyh".to_string(), Arc::new(font));
         proportional.insert(0, "msyh".to_string());
     }
@@ -6357,7 +6588,7 @@ fn setup_fonts(ctx: &egui::Context) {
         .insert(FontFamily::Proportional, proportional.clone());
 
     let mut bold_family = proportional.clone();
-    if let Some(font) = map_font(r"C:\Windows\Fonts\msyhbd.ttc") {
+    if let Some(font) = bold_font() {
         fonts
             .font_data
             .insert("msyh-bold".to_string(), Arc::new(font));
@@ -6377,11 +6608,72 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[cfg(target_os = "windows")]
+fn regular_font() -> Option<FontData> {
+    map_font_index(Path::new(r"C:\Windows\Fonts\msyh.ttc"), 0)
+}
+
+#[cfg(target_os = "windows")]
+fn bold_font() -> Option<FontData> {
+    map_font_index(Path::new(r"C:\Windows\Fonts\msyhbd.ttc"), 0)
+}
+
+/// macOS 26 的 PingFang 系统字体位于 AssetsV2；找不到时退回 Hiragino / STHeiti。
+#[cfg(target_os = "macos")]
+fn pingfang_path() -> Option<PathBuf> {
+    let direct = PathBuf::from("/System/Library/Fonts/PingFang.ttc");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let root = Path::new("/System/Library/AssetsV2/com_apple_MobileAsset_Font8");
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let candidate = entry.path().join("AssetData").join("PingFang.ttc");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn regular_font() -> Option<FontData> {
+    if let Some(path) = pingfang_path() {
+        // PingFang.ttc 第 4 个 face（index 3）是 PingFangSC-Regular
+        if let Some(font) = map_font_index(&path, 3) {
+            return Some(font);
+        }
+    }
+    [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ]
+    .iter()
+    .find_map(|path| map_font_index(Path::new(path), 0))
+}
+
+#[cfg(target_os = "macos")]
+fn bold_font() -> Option<FontData> {
+    if let Some(path) = pingfang_path() {
+        // index 11 是 PingFangSC-Semibold
+        if let Some(font) = map_font_index(&path, 11) {
+            return Some(font);
+        }
+    }
+    [
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ]
+    .iter()
+    .find_map(|path| map_font_index(Path::new(path), 0))
+}
+
 // System CJK fonts are ~20 MB each; mapping them keeps untouched glyph pages out of private memory.
-fn map_font(path: &str) -> Option<FontData> {
+fn map_font_index(path: &Path, index: u32) -> Option<FontData> {
     let file = fs::File::open(path).ok()?;
     let map = unsafe { memmap2::Mmap::map(&file).ok()? };
-    Some(FontData::from_blob(Arc::new(map), 0))
+    Some(FontData::from_blob(Arc::new(map), index))
 }
 
 fn load_save_dir() -> Option<PathBuf> {
@@ -6685,4 +6977,24 @@ mod tests {
         });
         output.textures_delta.clear();
     }
+    #[test]
+    fn blur_color_image_keeps_flat_color_and_smooths_edges() {
+        let flat = egui::ColorImage::filled([32, 16], Color32::from_rgb(10, 20, 30));
+        let blurred = blur_color_image(&flat);
+        assert_eq!(blurred.size, [2, 1]);
+        assert!(blurred.pixels.iter().all(|p| (p.r() as i32 - 10).abs() <= 1
+            && (p.g() as i32 - 20).abs() <= 1
+            && (p.b() as i32 - 30).abs() <= 1));
+        let mut split = egui::ColorImage::filled([64, 16], Color32::BLACK);
+        for y in 0..16 {
+            for x in 32..64 {
+                split.pixels[y * 64 + x] = Color32::WHITE;
+            }
+        }
+        let blurred = blur_color_image(&split);
+        let left = blurred.pixels[0].r();
+        let right = blurred.pixels[blurred.size[0] - 1].r();
+        assert!(left < right, "blurred halves should keep contrast: {left} vs {right}");
+    }
+
 }

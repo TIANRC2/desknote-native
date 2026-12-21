@@ -482,6 +482,22 @@ pub fn circle_button(
     enabled: bool,
 ) -> Response {
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::Icon {
+                icon,
+                style,
+                enabled,
+            },
+        );
+        if enabled && crate::native::take_click(id).is_some() {
+            return crate::native::force_clicked(response);
+        }
+        return response;
+    }
     let hovered = enabled && response.hovered();
     let painter = ui.painter().clone();
     let corner = rect.width() / 2.0;
@@ -539,6 +555,18 @@ pub fn circle_button(
 /// Toolbar item inside a group pill (transparent, hover highlight).
 pub fn toolbar_item(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, enabled: bool) -> Response {
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::ToolbarIcon { icon, enabled },
+        );
+        if enabled && crate::native::take_click(id).is_some() {
+            return crate::native::force_clicked(response);
+        }
+        return response;
+    }
     let painter = ui.painter().clone();
     if enabled && response.hovered() {
         painter.rect_filled(rect, radius(14.0), alpha(ink(), 12));
@@ -570,6 +598,22 @@ pub fn pill_button(
     enabled: bool,
 ) -> Response {
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::Pill {
+                label: label.to_string(),
+                style,
+                enabled,
+            },
+        );
+        if enabled && crate::native::take_click(id).is_some() {
+            return crate::native::force_clicked(response);
+        }
+        return response;
+    }
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let painter = ui.painter().clone();
@@ -646,7 +690,19 @@ pub fn pill_button(
 }
 
 /// White glass pill behind a group of toolbar items.
-pub fn paint_group(painter: &Painter, rect: Rect) {
+pub fn paint_group(ui: &mut Ui, painter: &Painter, rect: Rect) {
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        let id = Id::unique(("native-glass-group", rect.min.x.to_bits(), rect.min.y.to_bits()));
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::GlassGroup {
+                corner: rect.height() / 2.0,
+            },
+        );
+        return;
+    }
     card_shadow(painter, rect, rect.height() / 2.0);
     painter.rect_filled(
         rect,
@@ -703,7 +759,8 @@ pub fn search_field(
         TextEdit::singleline(value)
             .id(id)
             .frame(Frame::NONE)
-            .margin(egui::Margin::symmetric(0, 4))
+            .margin(egui::Margin::symmetric(0, 0))
+            .align(Align2::LEFT_CENTER)
             .font(FontId::new(14.0, FontFamily::Proportional))
             .text_color(ink())
             .hint_text(egui::RichText::new(placeholder).color(ink3()))
@@ -774,6 +831,19 @@ pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
 /// Toggle switch matching glisse's iOS-style switch (36x20).
 pub fn switch(ui: &mut Ui, id: Id, rect: Rect, checked: &mut bool) -> Response {
     let response = ui.interact(rect, id, Sense::click());
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::Switch { on: *checked },
+        );
+        if crate::native::take_click(id).is_some() {
+            *checked = !*checked;
+            return crate::native::force_clicked(response);
+        }
+        return response;
+    }
     if response.clicked() {
         *checked = !*checked;
     }
@@ -795,8 +865,70 @@ pub fn switch(ui: &mut Ui, id: Id, rect: Rect, checked: &mut bool) -> Response {
     response
 }
 
+/// Settings hotkey field: a glass capsule showing the recorded combo or a recording prompt.
+pub fn hotkey_button(ui: &mut Ui, id: Id, rect: Rect, value: &str, recording: bool) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        let label = if recording {
+            "按下快捷键…".to_string()
+        } else {
+            crate::hotkeys::display(value)
+        };
+        crate::native::register(ui.ctx(), id, rect, crate::native::Control::Hotkey { label });
+        if crate::native::take_click(id).is_some() {
+            return crate::native::force_clicked(response);
+        }
+        return response;
+    }
+    let p = ui.painter().clone();
+    if recording {
+        p.rect_filled(rect, radius(8.0), field());
+        p.rect_stroke(
+            rect.expand(2.5),
+            radius(10.0),
+            Stroke::new(2.0, alpha(accent(), 60)),
+            StrokeKind::Middle,
+        );
+        p.rect_stroke(
+            rect,
+            radius(8.0),
+            Stroke::new(1.0, accent()),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "按下快捷键…",
+            FontId::proportional(12.5),
+            accent(),
+        );
+    } else {
+        p.rect_filled(rect, radius(8.0), field());
+        p.rect_stroke(
+            rect,
+            radius(8.0),
+            Stroke::new(1.0, hair()),
+            StrokeKind::Inside,
+        );
+        paint_keycaps(&p, ui, rect.shrink2(egui::vec2(10.0, 0.0)), &crate::hotkeys::display(value));
+    }
+    response
+}
+
 /// Two-option segmented control; returns Some(new_index) when clicked.
 pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usize) -> Option<usize> {
+    if crate::native::ENABLED && ui.clip_rect().contains_rect(rect) {
+        crate::native::register(
+            ui.ctx(),
+            id,
+            rect,
+            crate::native::Control::Segmented {
+                labels: labels.iter().map(|label| label.to_string()).collect(),
+                selected,
+            },
+        );
+        return crate::native::take_click(id).filter(|&index| index != selected && index < labels.len());
+    }
     let painter = ui.painter().clone();
     painter.rect_filled(rect, radius(9.0), segment_bg());
     painter.rect_stroke(
