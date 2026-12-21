@@ -1,7 +1,6 @@
 //! Clipboard history panel window (Ctrl+Alt+Shift+B), a deferred egui viewport
 //! that can appear independently of the main window.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,17 +9,13 @@ use eframe::egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Painter, Rect,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportId,
 };
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, GUITHREADINFO, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, WM_MOUSEACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-};
+
+#[cfg(target_os = "windows")]
+#[path = "platform/panel_win.rs"]
+mod imp;
+#[cfg(target_os = "macos")]
+#[path = "platform/panel_mac.rs"]
+mod imp;
 
 use crate::history;
 use crate::ui::{self, Icon};
@@ -36,9 +31,9 @@ pub enum PanelAction {
 
 static ACTIONS: LazyLock<Mutex<Vec<PanelAction>>> = LazyLock::new(Default::default);
 static POSITION: LazyLock<Mutex<(i32, i32)>> = LazyLock::new(|| Mutex::new((0, 0)));
-static NO_ACTIVATE_HWND: AtomicIsize = AtomicIsize::new(0);
-// 手动拖动：记录按下时的鼠标屏幕坐标和窗口左上角（物理像素）
-static DRAG: LazyLock<Mutex<Option<(i32, i32, i32, i32)>>> = LazyLock::new(Default::default);
+
+/// macOS 使用自己创建的 AppKit NSPanel（不抢焦点），不再走 egui 视口。
+pub const NATIVE_WINDOW: bool = cfg!(target_os = "macos");
 
 pub fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("clipboard-panel")
@@ -94,18 +89,29 @@ impl ClipboardPanel {
         anchor_pid: u32,
         thread: u32,
     ) {
-        let (left, top) = anchor_position(thread).unwrap_or((48, 120));
-        *POSITION.lock().unwrap() = (left, top);
+        let _ = thread;
         self.target = target;
         self.anchor_pid = anchor_pid;
         self.shown = true;
         self.mouse_down = false;
-        ctx.request_repaint();
+        #[cfg(target_os = "macos")]
+        {
+            imp::show(ctx);
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (left, top) = anchor_position(thread).unwrap_or((48, 120));
+            *POSITION.lock().unwrap() = (left, top);
+            ctx.request_repaint();
+        }
     }
 
     pub fn hide(&mut self, ctx: &eframe::egui::Context) {
         self.shown = false;
         self.target = None;
+        #[cfg(target_os = "macos")]
+        imp::hide();
         // 不显示时不再调用 show_viewport_deferred，egui 会关闭这个窗口并释放资源。
         ctx.request_repaint();
     }
@@ -125,17 +131,10 @@ impl ClipboardPanel {
             self.hide(ctx);
             return;
         }
-        let down = unsafe {
-            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
-        };
+        let down = imp::mouse_down();
         if !self.mouse_down && down {
-            if let Some(point) = cursor_point() {
-                let (left, top) = *POSITION.lock().unwrap();
-                if point.x < left
-                    || point.x >= left + WIDTH
-                    || point.y < top
-                    || point.y >= top + HEIGHT
-                {
+            if let Some((x, y)) = imp::cursor_point() {
+                if !imp::point_in_panel(x, y) {
                     self.hide(ctx);
                     return;
                 }
@@ -145,16 +144,14 @@ impl ClipboardPanel {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn anchor_position(thread: u32) -> Option<(i32, i32)> {
-    let point = caret_point(thread).or_else(cursor_point)?;
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    Some(anchored(point, WIDTH, HEIGHT, 0, 0, screen_w, screen_h))
+    imp::anchor_position(thread)
 }
 
 /// Deferred viewport UI callback; runs on the panel viewport's own passes.
 pub fn deferred_ui(ui: &mut Ui) {
-    ensure_no_activate();
+    imp::ensure_no_activate();
     if let Some(rect) = ui.ctx().input(|input| input.viewport().outer_rect) {
         *POSITION.lock().unwrap() = (rect.left().round() as i32, rect.top().round() as i32);
     }
@@ -162,98 +159,6 @@ pub fn deferred_ui(ui: &mut Ui) {
         ACTIONS.lock().unwrap().push(action);
         ui.ctx().request_repaint();
     }
-}
-
-// egui/winit 的窗口点击或拖动时默认会激活并抢走前台焦点；改成不可激活浮层，
-// 点击、拖动和 StartDrag 都不再让其他应用的输入框失焦（同原版剪贴板面板）。
-fn ensure_no_activate() {
-    let cached = HWND(NO_ACTIVATE_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
-    if !cached.0.is_null() && unsafe { IsWindow(Some(cached)) }.as_bool() {
-        return;
-    }
-    // 按标题找本进程的面板窗口；winit 不暴露 HWND，同名窗口可能属于别的剪贴板工具
-    let mut after = HWND::default();
-    let hwnd = loop {
-        let Ok(candidate) =
-            (unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), w!("剪贴板")) })
-        else {
-            return;
-        };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(candidate, Some(&mut pid)) };
-        if pid == std::process::id() {
-            break candidate;
-        }
-        after = candidate;
-    };
-    NO_ACTIVATE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = (style & !(WS_EX_APPWINDOW.0 as isize))
-            | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        let _ = SetWindowSubclass(hwnd, Some(no_activate), 1, 0);
-    }
-}
-
-// 鼠标点击只落到面板上，不激活窗口、不把键盘焦点从原来的应用抢走
-unsafe extern "system" fn no_activate(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
-    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-}
-
-fn panel_hwnd() -> Option<HWND> {
-    let hwnd = HWND(NO_ACTIVATE_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
-    (!hwnd.0.is_null()).then_some(hwnd)
-}
-
-// egui 的 StartDrag 要求窗口有焦点，不可激活面板永远不满足；直接自己移动窗口
-fn drag_start() {
-    let Some(hwnd) = panel_hwnd() else {
-        return;
-    };
-    let mut cursor = POINT::default();
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cursor);
-        let _ = GetWindowRect(hwnd, &mut rect);
-    }
-    *DRAG.lock().unwrap() = Some((cursor.x, cursor.y, rect.left, rect.top));
-}
-
-fn drag_move(scale: f32) {
-    let Some((sx, sy, left, top)) = *DRAG.lock().unwrap() else {
-        return;
-    };
-    let Some(hwnd) = panel_hwnd() else {
-        return;
-    };
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
-        return;
-    }
-    let (x, y) = (left + cursor.x - sx, top + cursor.y - sy);
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    *POSITION.lock().unwrap() = ((x as f32 / scale).round() as i32, (y as f32 / scale).round() as i32);
 }
 
 fn draw(ui: &mut Ui) -> Option<PanelAction> {
@@ -310,7 +215,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     ui::ink3(),
                 );
                 y += line_h + 2.0;
-                let copy = crate::hotkeys::copy_hotkey();
+                let copy = crate::hotkeys::display(&crate::hotkeys::copy_hotkey());
                 let parts: Vec<&str> = copy.split('+').collect();
                 let widths: Vec<f32> = parts.iter().map(|p| ui::keycap_width(ui, p)).collect();
                 let caps_w: f32 =
@@ -426,13 +331,13 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
         Sense::click_and_drag(),
     );
     if drag.drag_started() {
-        drag_start();
+        imp::drag_start();
     }
     if drag.dragged() {
-        drag_move(ui.ctx().pixels_per_point());
+        imp::drag_move(ui.ctx().pixels_per_point());
     }
     if drag.drag_stopped() {
-        *DRAG.lock().unwrap() = None;
+        imp::drag_stop();
     }
     if drag.hovered() {
         ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grab);
@@ -574,36 +479,8 @@ fn ago(at: u64) -> String {
     }
 }
 
-fn caret_point(thread: u32) -> Option<POINT> {
-    if thread == 0 {
-        return None;
-    }
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err()
-        || info.hwndCaret.0.is_null()
-        || (info.rcCaret.right == 0 && info.rcCaret.bottom == 0)
-    {
-        return None;
-    }
-    let mut point = POINT {
-        x: info.rcCaret.right,
-        y: info.rcCaret.bottom,
-    };
-    unsafe { ClientToScreen(info.hwndCaret, &mut point) }
-        .as_bool()
-        .then_some(point)
-}
-
-fn cursor_point() -> Option<POINT> {
-    let mut point = POINT::default();
-    unsafe { GetCursorPos(&mut point) }.is_ok().then_some(point)
-}
-
 fn anchored(
-    point: POINT,
+    point: (i32, i32),
     width: i32,
     height: i32,
     left_bound: i32,
@@ -611,11 +488,11 @@ fn anchored(
     right_bound: i32,
     bottom_bound: i32,
 ) -> (i32, i32) {
-    let mut top = point.y + GAP;
+    let mut top = point.1 + GAP;
     if top + height > bottom_bound {
-        top = point.y - height - GAP;
+        top = point.1 - height - GAP;
     }
-    let left = point.x.min(right_bound - width).max(left_bound);
+    let left = point.0.min(right_bound - width).max(left_bound);
     let top = top.min(bottom_bound - height).max(top_bound);
     (left, top)
 }
@@ -627,19 +504,19 @@ mod tests {
     #[test]
     fn anchored_matches_original_rules() {
         assert_eq!(
-            anchored(POINT { x: 100, y: 100 }, 240, 360, 0, 0, 1920, 1080),
+            anchored((100, 100), 240, 360, 0, 0, 1920, 1080),
             (100, 108)
         );
         assert_eq!(
-            anchored(POINT { x: 100, y: 900 }, 240, 360, 0, 0, 1920, 1080),
+            anchored((100, 900), 240, 360, 0, 0, 1920, 1080),
             (100, 532)
         );
         assert_eq!(
-            anchored(POINT { x: 1900, y: 100 }, 240, 360, 0, 0, 1920, 1080),
+            anchored((1900, 100), 240, 360, 0, 0, 1920, 1080),
             (1680, 108)
         );
         assert_eq!(
-            anchored(POINT { x: -10, y: -10 }, 320, 360, 0, 0, 1920, 1080),
+            anchored((-10, -10), 320, 360, 0, 0, 1920, 1080),
             (0, 0)
         );
     }
