@@ -15,6 +15,7 @@ mod hotkeys;
 mod overview;
 mod panel;
 mod settings;
+mod shortcuts;
 mod theme;
 mod tray;
 mod ui;

@@ -79,6 +79,7 @@ struct MarqueeState {
 #[derive(Clone, Copy)]
 enum Action {
     NewWindow,
+    OpenShortcuts,
     Open,
     OpenOverview,
     OpenSettings,
@@ -94,6 +95,12 @@ enum Action {
     Cut,
     Copy,
     SelectAll,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeyTarget {
+    Global(usize),
+    App(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -436,6 +443,8 @@ pub struct DesknoteApp {
     install_request: bool,
     instance_id: u64,
     settings_open: bool,
+    shortcuts_open: bool,
+    shortcuts_error: Option<String>,
     settings_save_dir: String,
     settings_error: Option<String>,
     settings_close_background: bool,
@@ -443,7 +452,7 @@ pub struct DesknoteApp {
     settings_auto_text: bool,
     settings_auto_file: bool,
     settings_hotkeys: crate::hotkeys::Hotkeys,
-    recording_hotkey: Option<usize>,
+    recording_hotkey: Option<HotkeyTarget>,
     settings_attachment_reference: bool,
     settings_cache_dir: String,
     settings_cache_status: Option<String>,
@@ -524,6 +533,8 @@ impl DesknoteApp {
             install_request: false,
             instance_id,
             settings_open: false,
+            shortcuts_open: false,
+            shortcuts_error: None,
             settings_save_dir: String::new(),
             settings_error: None,
             settings_close_background: true,
@@ -2849,6 +2860,13 @@ impl DesknoteApp {
             Action::OpenOverview => {
                 self.open_overview_request = true;
             }
+            Action::OpenShortcuts => {
+                self.settings_hotkeys = crate::hotkeys::load();
+                crate::shortcuts::reload();
+                self.recording_hotkey = None;
+                self.shortcuts_error = None;
+                self.shortcuts_open = true;
+            }
             Action::OpenSettings => {
                 self.settings_save_dir = crate::settings::save_dir()
                     .map(|dir| dir.to_string_lossy().into_owned())
@@ -2860,7 +2878,6 @@ impl DesknoteApp {
                 self.settings_auto_text = text;
                 self.settings_auto_file = file;
                 self.settings_hotkeys = crate::hotkeys::load();
-                self.recording_hotkey = None;
                 self.settings_attachment_reference = settings::reference_attachments();
                 self.settings_cache_dir = settings::cache_dir()
                     .map(|dir| dir.to_string_lossy().into_owned())
@@ -2931,65 +2948,108 @@ impl DesknoteApp {
     }
 
     fn capture_hotkey(&mut self, ui: &Ui) {
-        let Some(index) = self.recording_hotkey else {
+        let Some(target) = self.recording_hotkey else {
             return;
         };
-        let events = ui.input(|input| input.events.clone());
         let mut chosen = None;
         let mut cancel = false;
-        for event in events {
-            if let Event::Key {
-                key,
-                physical_key,
-                modifiers,
-                pressed: true,
-                repeat: false,
-                ..
-            } = event
-            {
-                if key == Key::Escape {
+        // 录制中直接消费按键事件：Esc 只取消录制，不会关掉整个快捷键弹窗
+        ui.input_mut(|input| {
+            let win = win_pressed();
+            input.events.retain(|event| {
+                if chosen.is_some() || cancel {
+                    return true;
+                }
+                let Event::Key {
+                    key,
+                    physical_key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if *key == Key::Escape {
                     cancel = true;
-                    break;
+                    return false;
                 }
-                if let Some(combo) = combo_name(key, physical_key, modifiers, win_pressed()) {
+                if let Some(combo) = combo_name(*key, *physical_key, *modifiers, win) {
                     chosen = Some(combo);
-                    break;
                 }
-            }
-        }
+                false
+            });
+        });
         if cancel || chosen.is_some() {
             self.recording_hotkey = None;
             crate::hotkeys::set_paused(false);
         }
-        if let Some(combo) = chosen {
-            let others: Vec<&String> = match index {
-                0 => vec![&self.settings_hotkeys.paste, &self.settings_hotkeys.open, &self.settings_hotkeys.show],
-                1 => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.open, &self.settings_hotkeys.show],
-                2 => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.paste, &self.settings_hotkeys.show],
-                _ => vec![&self.settings_hotkeys.copy, &self.settings_hotkeys.paste, &self.settings_hotkeys.open],
-            };
-            if others.iter().any(|other| other.eq_ignore_ascii_case(&combo)) {
-                self.settings_error = Some("快捷键不能和已有的重复".to_string());
-                return;
+        let Some(combo) = chosen else {
+            return;
+        };
+        if matches!(target, HotkeyTarget::App(_))
+            && combo
+                .split('+')
+                .any(|part| part.eq_ignore_ascii_case("Win"))
+        {
+            self.shortcuts_error = Some("便笺快捷键不支持 Win 键".to_string());
+            return;
+        }
+        let globals = [
+            self.settings_hotkeys.copy.clone(),
+            self.settings_hotkeys.paste.clone(),
+            self.settings_hotkeys.open.clone(),
+            self.settings_hotkeys.show.clone(),
+        ];
+        let apps = crate::shortcuts::combos();
+        let duplicate = match target {
+            HotkeyTarget::Global(index) => {
+                globals
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != index && other.eq_ignore_ascii_case(&combo))
+                    || apps.iter().any(|(_, other)| other.eq_ignore_ascii_case(&combo))
             }
-            let key = match index {
-                0 => "desknote.hotkey.copy",
-                1 => "desknote.hotkey.paste",
-                2 => "desknote.hotkey.open",
-                _ => "desknote.hotkey.show",
-            };
-            match index {
-                0 => self.settings_hotkeys.copy = combo.clone(),
-                1 => self.settings_hotkeys.paste = combo.clone(),
-                2 => self.settings_hotkeys.open = combo.clone(),
-                _ => self.settings_hotkeys.show = combo.clone(),
+            HotkeyTarget::App(index) => {
+                let action = crate::shortcuts::ShortcutAction::ALL[index];
+                globals.iter().any(|other| other.eq_ignore_ascii_case(&combo))
+                    || apps
+                        .iter()
+                        .any(|(other_action, other)| *other_action != action && other.eq_ignore_ascii_case(&combo))
             }
-            match settings::set(key, Some(&combo)) {
-                Ok(()) => {
-                    let _ = crate::hotkeys::apply(self.settings_hotkeys.clone());
-                    self.settings_error = None;
+        };
+        if duplicate {
+            self.shortcuts_error = Some("快捷键不能和已有的重复".to_string());
+            return;
+        }
+        match target {
+            HotkeyTarget::Global(index) => {
+                let key = match index {
+                    0 => "desknote.hotkey.copy",
+                    1 => "desknote.hotkey.paste",
+                    2 => "desknote.hotkey.open",
+                    _ => "desknote.hotkey.show",
+                };
+                match index {
+                    0 => self.settings_hotkeys.copy = combo.clone(),
+                    1 => self.settings_hotkeys.paste = combo.clone(),
+                    2 => self.settings_hotkeys.open = combo.clone(),
+                    _ => self.settings_hotkeys.show = combo.clone(),
                 }
-                Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
+                match settings::set(key, Some(&combo)) {
+                    Ok(()) => match crate::hotkeys::apply(self.settings_hotkeys.clone()) {
+                        Ok(()) => self.shortcuts_error = None,
+                        Err(error) => self.shortcuts_error = Some(error),
+                    },
+                    Err(error) => self.shortcuts_error = Some(format!("保存失败：{error}")),
+                }
+            }
+            HotkeyTarget::App(index) => {
+                let action = crate::shortcuts::ShortcutAction::ALL[index];
+                match crate::shortcuts::set(action, &combo) {
+                    Ok(()) => self.shortcuts_error = None,
+                    Err(error) => self.shortcuts_error = Some(format!("保存失败：{error}")),
+                }
             }
         }
     }
@@ -2998,13 +3058,11 @@ impl DesknoteApp {
         if !self.settings_open {
             return;
         }
-        self.capture_hotkey(ui);
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
         let width = 580.0_f32.min(screen.width() - 16.0);
         let height = (screen.height() * 2.0 / 3.0).clamp(320.0, screen.height() - 24.0);
         let mut close = false;
-        let mut start_recording: Option<usize> = None;
         let mut pick_save = false;
         let mut clear_save = false;
         let mut pick_cache = false;
@@ -3015,14 +3073,6 @@ impl DesknoteApp {
         let mut update_download = false;
         let mut update_install = false;
         let update_state = update::snapshot();
-        let recording = self.recording_hotkey;
-        let labels = ["复制到剪贴板", "粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
-        let values = [
-            self.settings_hotkeys.copy.clone(),
-            self.settings_hotkeys.paste.clone(),
-            self.settings_hotkeys.open.clone(),
-            self.settings_hotkeys.show.clone(),
-        ];
         let mut changed_auto = false;
         let frame = egui::Frame::new()
             .fill(ui::surface())
@@ -3120,35 +3170,6 @@ impl DesknoteApp {
                                     if let Err(error) = settings::set("desknote.theme", Some(value)) {
                                         self.settings_error = Some(format!("保存失败：{error}"));
                                     }
-                                }
-
-                                // 快捷键
-                                ui.add_space(6.0);
-                                settings_title(ui, content_w, "快捷键");
-                                for (index, label) in labels.iter().enumerate() {
-                                    let row = settings_row(ui, content_w, 46.0, index == 0, label, None);
-                                    let field = Rect::from_min_size(
-                                        pos2(row.max.x - 156.0, row.center().y - 15.0),
-                                        egui::vec2(156.0, 30.0),
-                                    );
-                                    let response = ui::hotkey_button(
-                                        ui,
-                                        Id::unique(("hotkey-field", self.instance_id, index)),
-                                        field,
-                                        &values[index],
-                                        recording == Some(index),
-                                    );
-                                    if response.clicked() {
-                                        start_recording = Some(index);
-                                    }
-                                    if response.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                }
-                                if cfg!(target_os = "macos") {
-                                    settings_note(ui, content_w, "点击后按下新的组合，至少带 ⌘、⌥、⇧ 或 Ctrl。");
-                                } else {
-                                    settings_note(ui, content_w, "点击后按下新的组合，至少带 Ctrl、Alt、Shift 或 Win。");
                                 }
 
                                 ui.add_space(22.0);
@@ -3579,13 +3600,6 @@ impl DesknoteApp {
             }
             crate::autoadd::reload_settings();
         }
-        if let Some(index) = start_recording {
-            if self.recording_hotkey != Some(index) {
-                self.stop_hotkey_recording();
-                self.recording_hotkey = Some(index);
-                crate::hotkeys::set_paused(true);
-            }
-        }
         if pick_save {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 let value = dir.to_string_lossy().into_owned();
@@ -3692,6 +3706,183 @@ impl DesknoteApp {
             self.stop_hotkey_recording();
             self.settings_open = false;
             self.settings_error = None;
+        }
+    }
+
+    fn show_shortcuts(&mut self, ui: &Ui) {
+        if !self.shortcuts_open {
+            return;
+        }
+        self.capture_hotkey(ui);
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let width = 540.0_f32.min(screen.width() - 16.0);
+        let height = (screen.height() * 0.78).clamp(300.0, 640.0);
+        let mut close = false;
+        let mut start_recording: Option<HotkeyTarget> = None;
+        let mut clicked_row = false;
+        let recording = self.recording_hotkey;
+        let global_labels = ["复制到剪贴板", "粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
+        let global_values = [
+            self.settings_hotkeys.copy.clone(),
+            self.settings_hotkeys.paste.clone(),
+            self.settings_hotkeys.open.clone(),
+            self.settings_hotkeys.show.clone(),
+        ];
+        let app_combos = crate::shortcuts::combos();
+        let frame = egui::Frame::new()
+            .fill(ui::surface())
+            .corner_radius(ui::radius(20.0))
+            .stroke(Stroke::new(1.0, ui::hair()))
+            .inner_margin(egui::Margin::ZERO)
+            .shadow(egui::Shadow {
+                offset: [0, 20],
+                blur: 48,
+                spread: 0,
+                color: Color32::from_black_alpha(64),
+            });
+        let response = egui::Modal::new(Id::unique(("shortcuts", self.instance_id)))
+            .area(
+                egui::Modal::default_area(Id::unique(("shortcuts-area", self.instance_id)))
+                    .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0)),
+            )
+            .backdrop_color(ui::modal_scrim())
+            .frame(frame)
+            .show(&ctx, |ui| {
+                ui.set_width(width);
+                ui.set_height(height);
+                let painter = ui.painter().clone();
+                let (handle_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 11.0), Sense::hover());
+                painter.rect_filled(
+                    Rect::from_center_size(handle_rect.center(), egui::vec2(36.0, 5.0)),
+                    CornerRadius::same(3),
+                    ui::handle(),
+                );
+                let (header_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 42.0), Sense::hover());
+                painter.text(
+                    header_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "快捷键",
+                    FontId::new(17.0, FontFamily::Name("bold".into())),
+                    ui::ink(),
+                );
+                let close_rect = Rect::from_min_size(
+                    pos2(header_rect.max.x - 10.0 - 32.0, header_rect.center().y - 16.0),
+                    egui::vec2(32.0, 32.0),
+                );
+                if ui::circle_button(
+                    ui,
+                    Id::unique(("shortcuts-close", self.instance_id)),
+                    close_rect,
+                    Icon::Close,
+                    ui::CircleStyle::Glass,
+                    true,
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+                let body_h = (height - 57.0).max(120.0);
+                ScrollArea::vertical()
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(22.0);
+                            ui.vertical(|ui| {
+                                let content_w = width - 44.0;
+                                ui.set_width(content_w);
+                                ui.add_space(4.0);
+                                settings_title(ui, content_w, "全局快捷键");
+                                for (index, label) in global_labels.iter().enumerate() {
+                                    let row = settings_row(ui, content_w, 46.0, index == 0, label, None);
+                                    let field = Rect::from_min_size(
+                                        pos2(row.max.x - 168.0, row.center().y - 15.0),
+                                        egui::vec2(168.0, 30.0),
+                                    );
+                                    let target = HotkeyTarget::Global(index);
+                                    let response = ui::hotkey_button(
+                                        ui,
+                                        Id::unique(("shortcut-global", self.instance_id, index)),
+                                        field,
+                                        &global_values[index],
+                                        recording == Some(target),
+                                    );
+                                    if response.clicked() {
+                                        clicked_row = true;
+                                        start_recording = Some(target);
+                                    }
+                                    if response.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                                ui.add_space(14.0);
+                                settings_title(ui, content_w, "便笺快捷键");
+                                for (index, (action, combo)) in app_combos.iter().enumerate() {
+                                    let row = settings_row(ui, content_w, 46.0, index == 0, action.label(), None);
+                                    let field = Rect::from_min_size(
+                                        pos2(row.max.x - 168.0, row.center().y - 15.0),
+                                        egui::vec2(168.0, 30.0),
+                                    );
+                                    let target = HotkeyTarget::App(index);
+                                    let response = ui::hotkey_button(
+                                        ui,
+                                        Id::unique(("shortcut-app", self.instance_id, index)),
+                                        field,
+                                        combo,
+                                        recording == Some(target),
+                                    );
+                                    if response.clicked() {
+                                        clicked_row = true;
+                                        start_recording = Some(target);
+                                    }
+                                    if response.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                if cfg!(target_os = "macos") {
+                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 ⌘、⌥、⇧ 或 Ctrl）；Esc 或点击其他区域可取消录制，录制时会临时暂停全局热键。");
+                                } else {
+                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 Ctrl、Alt、Shift 或 Win）；Esc 或点击其他区域可取消录制，录制时会临时暂停全局热键。");
+                                }
+                                if let Some(error) = &self.shortcuts_error {
+                                    settings_error(ui, content_w, error);
+                                }
+                                ui.add_space(24.0);
+                            });
+                        });
+                    });
+            });
+        // 录制中点击弹窗其他区域（或遮罩外）：只取消录制，不关闭弹窗
+        let clicked_elsewhere = ui.input(|input| input.pointer.primary_clicked());
+        if self.recording_hotkey.is_some() && !clicked_row && clicked_elsewhere {
+            self.stop_hotkey_recording();
+            self.shortcuts_error = None;
+        } else if response.should_close() {
+            if self.recording_hotkey.is_some() {
+                self.stop_hotkey_recording();
+                self.shortcuts_error = None;
+            } else {
+                close = true;
+            }
+        }
+        if let Some(target) = start_recording {
+            if self.recording_hotkey != Some(target) {
+                self.stop_hotkey_recording();
+                self.recording_hotkey = Some(target);
+                crate::hotkeys::set_paused(true);
+            }
+        }
+        if close {
+            self.stop_hotkey_recording();
+            self.shortcuts_open = false;
+            self.shortcuts_error = None;
         }
     }
 
@@ -4361,6 +4552,7 @@ impl DesknoteApp {
         let mut actions: Vec<Action> = Vec::new();
         let editor_focused = self.editor.has_focus(ui.ctx());
         let dialog_open = self.settings_open
+            || self.shortcuts_open
             || self.confirm.is_some()
             || self.delete_confirm
             || self.viewer.is_some()
@@ -4369,6 +4561,7 @@ impl DesknoteApp {
             && ui.ctx().memory(|memory| {
                 memory.has_focus(Id::unique(("find-input", self.instance_id)))
             });
+        let shortcut_specs = crate::shortcuts::ordered();
         ui.input_mut(|input| {
             if dialog_open {
                 return;
@@ -4383,46 +4576,46 @@ impl DesknoteApp {
                     self.cancel_ime();
                     return;
                 }
-                if input.consume_key(Modifiers::COMMAND, Key::Z)
-                    || input.consume_key(Modifiers::COMMAND, Key::Y)
-                    || input.consume_key(shift, Key::Z)
-                {
-                    self.cancel_ime();
-                    return;
+                for (action, modifiers, key) in &shortcut_specs {
+                    if matches!(
+                        action,
+                        crate::shortcuts::ShortcutAction::Undo | crate::shortcuts::ShortcutAction::Redo
+                    ) && input.consume_key(*modifiers, *key)
+                    {
+                        self.cancel_ime();
+                        return;
+                    }
                 }
             }
-            // 更具体的组合键先匹配，否则 Ctrl+Shift+O 会被 Ctrl+O 吃掉
-            if input.consume_key(shift, Key::O) {
-                actions.push(Action::OpenOverview);
-            }
-            if input.consume_key(shift, Key::M) {
-                actions.push(Action::ToggleCollapse);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::S) {
-                actions.push(Action::Save);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::O) {
-                actions.push(Action::Open);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::N) {
-                actions.push(Action::NewWindow);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::F) {
-                if self.collapsed {
-                    actions.push(Action::ToggleCollapse);
+            // 已按修饰键数量从多到少排序，Ctrl+Shift+O 会先于 Ctrl+O 匹配
+            for (action, modifiers, key) in &shortcut_specs {
+                use crate::shortcuts::ShortcutAction as SA;
+                let applicable = match action {
+                    SA::Undo | SA::Redo | SA::SelectAll => editor_focused,
+                    _ => true,
+                };
+                if !applicable || !input.consume_key(*modifiers, *key) {
+                    continue;
                 }
-                actions.push(Action::OpenFind);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::Plus)
-                || input.consume_key(Modifiers::COMMAND, Key::Equals)
-            {
-                actions.push(Action::ZoomIn);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::Minus) {
-                actions.push(Action::ZoomOut);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::Num0) {
-                actions.push(Action::ZoomReset);
+                match action {
+                    SA::NewWindow => actions.push(Action::NewWindow),
+                    SA::Open => actions.push(Action::Open),
+                    SA::Save => actions.push(Action::Save),
+                    SA::OpenOverview => actions.push(Action::OpenOverview),
+                    SA::OpenFind => {
+                        if self.collapsed {
+                            actions.push(Action::ToggleCollapse);
+                        }
+                        actions.push(Action::OpenFind);
+                    }
+                    SA::ToggleCollapse => actions.push(Action::ToggleCollapse),
+                    SA::ZoomIn => actions.push(Action::ZoomIn),
+                    SA::ZoomOut => actions.push(Action::ZoomOut),
+                    SA::ZoomReset => actions.push(Action::ZoomReset),
+                    SA::Undo => actions.push(Action::Undo),
+                    SA::Redo => actions.push(Action::Redo),
+                    SA::SelectAll => actions.push(Action::SelectAll),
+                }
             }
             if self.find_open {
                 if input.consume_key(Modifiers::default(), Key::Escape) {
@@ -4431,17 +4624,6 @@ impl DesknoteApp {
                     self.step_find(-1);
                 } else if find_focused && input.consume_key(Modifiers::default(), Key::Enter) {
                     self.step_find(1);
-                }
-            }
-            if editor_focused {
-                if input.consume_key(shift, Key::Z)
-                    || input.consume_key(Modifiers::COMMAND, Key::Y)
-                {
-                    actions.push(Action::Redo);
-                } else if input.consume_key(Modifiers::COMMAND, Key::Z) {
-                    actions.push(Action::Undo);
-                } else if input.consume_key(Modifiers::COMMAND, Key::A) {
-                    actions.push(Action::SelectAll);
                 }
             }
         });
@@ -4481,12 +4663,14 @@ impl DesknoteApp {
         let mut title_cancel = false;
         let screen = ui.ctx().content_rect();
         let overlay_blocked = self.settings_open
+            || self.shortcuts_open
             || self.confirm.is_some()
             || self.delete_confirm
             || self.viewer.is_some()
             || self.popup.is_some();
         // 弹出菜单时工具栏仍保持正常可用外观（原生按钮禁用态会变得很透）；弹窗/查看器才禁用
         let toolbar_blocked = self.settings_open
+            || self.shortcuts_open
             || self.confirm.is_some()
             || self.delete_confirm
             || self.viewer.is_some();
@@ -4796,6 +4980,7 @@ impl DesknoteApp {
 
         let dock_blocked = self.collapsed
             || self.settings_open
+            || self.shortcuts_open
             || self.confirm.is_some()
             || self.delete_confirm
             || self.viewer.is_some()
@@ -4817,13 +5002,22 @@ impl DesknoteApp {
                 || !self.extra_ranges.is_empty();
             let (rows, width) = match &popup.kind {
                 PopupKind::TopMore => (
-                    vec![ui::MenuRow::Item(ui::MenuEntry {
-                        label: "设置".to_string(),
-                        hint: None,
-                        icon: Some(Icon::Gear),
-                        destructive: false,
-                        enabled: true,
-                    })],
+                    vec![
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "快捷键".to_string(),
+                            hint: None,
+                            icon: Some(Icon::Note),
+                            destructive: false,
+                            enabled: true,
+                        }),
+                        ui::MenuRow::Item(ui::MenuEntry {
+                            label: "设置".to_string(),
+                            hint: None,
+                            icon: Some(Icon::Gear),
+                            destructive: false,
+                            enabled: true,
+                        }),
+                    ],
                     160.0,
                 ),
                 PopupKind::EditorMenu => (
@@ -4931,7 +5125,10 @@ impl DesknoteApp {
                     }
                 }
                 ui::MenuOutcome::Chosen(index) => match &popup.kind {
-                    PopupKind::TopMore => actions.push(Action::OpenSettings),
+                    PopupKind::TopMore => match index {
+                        0 => actions.push(Action::OpenShortcuts),
+                        _ => actions.push(Action::OpenSettings),
+                    },
                     PopupKind::UpdateDock => match index {
                         2 => update::download(),
                         3 => update::ignore(),
@@ -4965,6 +5162,7 @@ impl DesknoteApp {
             self.run_action(ui, action);
         }
         self.show_settings(ui);
+        self.show_shortcuts(ui);
         self.show_confirm(ui);
         self.show_delete_confirm(ui);
         let ui_ctx = ui.ctx().clone();
