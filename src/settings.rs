@@ -1,15 +1,18 @@
-//! Application settings stored in `%LOCALAPPDATA%\com.desknote.app\settings.json`,
+//! Application settings stored in the per-user app data directory (`settings.json`),
 //! preserving unknown keys written by the Tauri version.
 
 use std::fs;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
+#[path = "platform/settings_win.rs"]
+mod imp;
+#[cfg(target_os = "macos")]
+#[path = "platform/settings_mac.rs"]
+mod imp;
+
 fn settings_path() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("com.desknote.app")
-            .join("settings.json"),
-    )
+    Some(imp::data_dir()?.join("settings.json"))
 }
 
 pub fn load() -> serde_json::Map<String, serde_json::Value> {
@@ -82,9 +85,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 pub fn default_cache_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("com.desknote.app")
-        .join("files")
+    imp::data_dir().unwrap_or_default().join("files")
 }
 
 pub fn delete_on_paste() -> bool {
@@ -94,48 +95,37 @@ pub fn delete_on_paste() -> bool {
         == Some("on")
 }
 
-const AUTOSTART_VALUE: &str = "Desknote Native";
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
 pub fn autostart_enabled() -> bool {
-    use windows::core::w;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-    // 直接读注册表，避免起 reg.exe 子进程卡住设置面板的打开。
-    let mut size: u32 = 0;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            w!("Desknote Native"),
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-    };
-    status.0 == 0
+    imp::autostart_enabled()
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let status = if enabled {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let value = format!("\"{}\" --autostart", exe.display());
-        std::process::Command::new("reg")
-            .args(["add", RUN_KEY, "/v", AUTOSTART_VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
-            .creation_flags(0x0800_0000)
-            .status()
-    } else {
-        std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", AUTOSTART_VALUE, "/f"])
-            .creation_flags(0x0800_0000)
-            .status()
-    };
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err("更新开机自启设置失败".to_string()),
-        Err(error) => Err(error.to_string()),
-    }
+    imp::set_autostart(enabled)
+}
+
+#[cfg(target_os = "macos")]
+pub fn accessibility_trusted() -> bool {
+    imp::accessibility_trusted()
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_accessibility_settings() {
+    imp::open_accessibility_settings()
+}
+
+#[cfg(target_os = "macos")]
+pub fn input_monitoring_trusted() -> bool {
+    imp::input_monitoring_trusted()
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_input_monitoring() {
+    imp::request_input_monitoring()
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_input_monitoring_settings() {
+    imp::open_input_monitoring_settings()
 }
 
 pub fn save_dir() -> Option<PathBuf> {

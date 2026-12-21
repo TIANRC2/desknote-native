@@ -7,7 +7,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Color32, FontFamily, FontId, Frame, Ui, ViewportBuilder, ViewportId, pos2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+#[cfg(target_os = "windows")]
+#[path = "platform/hud_win.rs"]
+mod imp;
+#[cfg(target_os = "macos")]
+#[path = "platform/hud_mac.rs"]
+mod imp;
 
 const WIDTH: f32 = 300.0;
 const HEIGHT: f32 = 40.0;
@@ -52,8 +58,7 @@ pub fn is_visible() -> bool {
 }
 
 fn position() -> (f32, f32) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+    let (screen_w, screen_h) = imp::screen_size();
     (
         (screen_w - WIDTH - 24.0).max(0.0),
         (screen_h - HEIGHT - 56.0).max(0.0),

@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod annotate;
 mod app;
@@ -8,6 +8,7 @@ mod clipboard;
 mod deletepaste;
 mod document;
 mod hud;
+mod native;
 mod instance;
 mod history;
 mod hotkeys;
@@ -17,6 +18,10 @@ mod settings;
 mod theme;
 mod tray;
 mod ui;
+#[cfg(target_os = "windows")]
+mod update;
+#[cfg(target_os = "macos")]
+#[path = "platform/update_mac.rs"]
 mod update;
 
 fn main() -> eframe::Result {

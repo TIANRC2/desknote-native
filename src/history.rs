@@ -4,8 +4,6 @@ use std::sync::{LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
-
 use crate::attachments::AttachmentStore;
 use crate::clipboard::{ClipFile, ClipboardSegment, clip_dir, write_clipboard, write_clipboard_in};
 use crate::hotkeys;
@@ -38,7 +36,7 @@ fn own_sequence(current: u32, written: u32) -> bool {
 
 /// 系统剪贴板仍是本应用最后写入的内容时，返回对应的原始记录。
 pub fn own_entry() -> Option<HistoryEntry> {
-    let current = unsafe { GetClipboardSequenceNumber() };
+    let current = crate::clipboard::current_sequence();
     if !own_sequence(current, crate::clipboard::written_sequence()) {
         return None;
     }
@@ -146,7 +144,10 @@ pub fn deliver_to_foreground() -> Result<(), String> {
         request_self_paste(entry);
         return Ok(());
     }
-    deliver_entry_to_pid(&entry, target)
+    match deliver_entry_to_pid(&entry, target) {
+        Ok(()) => Ok(()),
+        Err(_) => fallback_clipboard(&entry),
+    }
 }
 
 pub fn deliver_entry_to_target(
@@ -161,10 +162,7 @@ pub fn deliver_entry_to_target(
         return Ok(());
     }
     if hotkeys::foreground_pid() != pid {
-        unsafe {
-            let window = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
-        }
+        hotkeys::activate_target((hwnd, pid));
         sleep(Duration::from_millis(140));
     }
     if hotkeys::foreground_pid() != pid {
@@ -192,6 +190,9 @@ fn fallback_clipboard(entry: &HistoryEntry) -> Result<(), String> {
 }
 
 fn deliver_entry_to_pid(entry: &HistoryEntry, target: u32) -> Result<(), String> {
+    if !hotkeys::can_synthesize_paste() {
+        return Err("未获得辅助功能权限".to_string());
+    }
     if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }

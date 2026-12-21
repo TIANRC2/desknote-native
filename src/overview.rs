@@ -12,8 +12,6 @@ use eframe::egui::{
     Rect, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     pos2, vec2,
 };
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use crate::attachments::{AttachmentStore, open_path, reveal_path};
 use crate::document::{Cell, Media, parse_html};
@@ -1208,61 +1206,48 @@ fn preview_text_paragraphs(paragraphs: &[crate::document::Paragraph]) -> String 
     text.chars().take(320).collect()
 }
 
-fn local_time(time: SystemTime) -> Option<SYSTEMTIME> {
-    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let intervals = (since.as_secs() + 11_644_473_600) * 10_000_000
-        + (since.subsec_nanos() / 100) as u64;
-    let file_time = FILETIME {
-        dwLowDateTime: (intervals & 0xffff_ffff) as u32,
-        dwHighDateTime: (intervals >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToSystemTime(&file_time, &mut utc).is_err()
-            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
-        {
-            return None;
-        }
-    }
-    Some(local)
+fn local_time(time: SystemTime) -> Option<chrono::DateTime<chrono::Local>> {
+    Some(chrono::DateTime::<chrono::Local>::from(time))
 }
 
-fn same_day(a: &SYSTEMTIME, b: &SYSTEMTIME) -> bool {
-    a.wYear == b.wYear && a.wMonth == b.wMonth && a.wDay == b.wDay
+fn same_day(a: &chrono::DateTime<chrono::Local>, b: &chrono::DateTime<chrono::Local>) -> bool {
+    use chrono::Datelike;
+    a.year() == b.year() && a.month() == b.month() && a.day() == b.day()
 }
 
 fn format_when(time: SystemTime) -> String {
+    use chrono::{Datelike, Timelike};
     let Some(date) = local_time(time) else {
         return String::new();
     };
     let now_time = SystemTime::now();
     let now = local_time(now_time).unwrap_or(date);
     if same_day(&date, &now) {
-        return format!("今天 {:02}:{:02}", date.wHour, date.wMinute);
+        return format!("今天 {:02}:{:02}", date.hour(), date.minute());
     }
     if let Some(yesterday) =
         local_time(now_time.checked_sub(Duration::from_secs(86400)).unwrap_or(now_time))
     {
         if same_day(&date, &yesterday) {
-            return format!("昨天 {:02}:{:02}", date.wHour, date.wMinute);
+            return format!("昨天 {:02}:{:02}", date.hour(), date.minute());
         }
     }
-    if date.wYear == now.wYear {
-        format!("{}-{:02}", date.wMonth, date.wDay)
+    if date.year() == now.year() {
+        format!("{}-{:02}", date.month(), date.day())
     } else {
-        format!("{}-{}-{:02}", date.wYear, date.wMonth, date.wDay)
+        format!("{}-{}-{:02}", date.year(), date.month(), date.day())
     }
 }
 
 #[cfg(test)]
 fn format_time(time: SystemTime) -> String {
+    use chrono::{Datelike, Timelike};
     let Some(local) = local_time(time) else {
         return String::new();
     };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+        local.year(), local.month(), local.day(), local.hour(), local.minute()
     )
 }
 

@@ -4,19 +4,34 @@ version = "0.6.5"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts", "links"] }
 egui_richedit = "0.18"
 rfd = { version = "0.18", default-features = false }
 memmap2 = "0.9"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 base64 = "0.22"
 tray-icon = { version = "0.28", default-features = false }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 serde_json = "1"
-minisign-verify = "0.3"
+ab_glyph = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+raw-window-handle = "0.6"
 
-[build-dependencies]
+[target.'cfg(windows)'.dependencies]
+minisign-verify = "0.3"
+eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts", "links"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "clipboard", "default_fonts", "links"] }
+objc2 = { version = "0.6", features = ["alloc"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSFileManager", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGlassEffectView", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSScreen", "NSSegmentedControl", "NSStatusBar", "NSStatusItem", "NSSwitch", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "CFMachPort", "CFString"] }
+objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+objc2-application-services = { version = "0.3", features = ["AXUIElement"] }
+global-hotkey = "0.11"
 
 [profile.release]
 opt-level = "s"

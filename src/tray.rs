@@ -82,10 +82,14 @@ impl AppTray {
             tray_ctx.request_repaint();
         }));
 
-        let icon_handle = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_icon(icon)
-            .with_tooltip("Desknote Native")
+            .with_tooltip("Desknote Native");
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon);
+        let icon_handle = builder
             .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;

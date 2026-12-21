@@ -2,23 +2,13 @@
 
 use std::f32::consts::TAU;
 use std::io::Cursor;
-use std::mem::size_of;
+use std::sync::LazyLock;
 
 use eframe::egui::{
     Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
     vec2,
 };
 use image::RgbaImage;
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
-    GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BI_RGB,
-    BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, FF_DONTCARE,
-    FW_NORMAL, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
-};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Pen,
@@ -296,105 +286,62 @@ pub fn rasterize(image: &mut RgbaImage, annotations: &[Annotation]) {
     }
 }
 
-/// Render text into a grayscale coverage mask with GDI (keeps CJK glyph support).
+/// Render text into a grayscale coverage mask with a system CJK font (pure Rust rasterizer).
 fn text_mask(text: &str, pixel_height: i32) -> Option<(u32, u32, Vec<u8>)> {
-    unsafe {
-        let hdc: HDC = CreateCompatibleDC(None);
-        if hdc.0.is_null() {
-            return None;
-        }
-        let font = CreateFontW(
-            -pixel_height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            FF_DONTCARE.0 as u32,
-            w!("Microsoft YaHei UI"),
-        );
-        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut size = SIZE::default();
-        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
-        let width = (size.cx.max(1) + 4) as i32;
-        let height = (size.cy.max(pixel_height).max(1) + 4) as i32;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(
-            Some(hdc),
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        ) else {
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-            let _ = DeleteDC(hdc);
-            return None;
-        };
-        if bits.is_null() {
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-            let _ = DeleteDC(hdc);
-            return None;
-        }
-        let old_bitmap = SelectObject(hdc, HGDIOBJ(bitmap.0));
-        let count = (width as usize) * (height as usize);
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, count);
-        pixels.fill(0x00FF_FFFF);
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(0));
-        let mut area = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-        let flags = DRAW_TEXT_FORMAT(
-            DT_SINGLELINE.0 | DT_LEFT.0 | DT_TOP.0 | DT_NOPREFIX.0 | DT_NOCLIP.0,
-        );
-        let drawn = DrawTextW(hdc, &mut wide, &mut area, flags);
-        let _ = GdiFlush();
-        let result = if drawn > 0 {
-            let mut mask = Vec::with_capacity(count);
-            for pixel in pixels.iter() {
-                let b = pixel & 0xFF;
-                let g = (pixel >> 8) & 0xFF;
-                let r = (pixel >> 16) & 0xFF;
-                let luminance = ((b + g + r) / 3).min(255) as u8;
-                mask.push(255 - luminance);
-            }
-            Some((width as u32, height as u32, mask))
-        } else {
-            None
-        };
-        SelectObject(hdc, old_bitmap);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteDC(hdc);
-        result
+    use ab_glyph::{Font, PxScale, ScaleFont, point};
+
+    static FONT: LazyLock<Option<ab_glyph::FontVec>> = LazyLock::new(load_text_font);
+    let font = FONT.as_ref()?;
+    let scale = PxScale::from(pixel_height.max(1) as f32);
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+    let descent = scaled.descent();
+    let height = ((ascent - descent).ceil().max(1.0) as i32) + 4;
+    let mut pen = 0.0f32;
+    let mut glyphs = Vec::new();
+    for c in text.chars() {
+        let id = scaled.glyph_id(c);
+        let advance = scaled.h_advance(id);
+        glyphs.push(id.with_scale_and_position(scale, point(pen, ascent + 2.0)));
+        pen += advance;
     }
+    let width = ((pen.ceil().max(1.0) as i32) + 4).max(1);
+    let mut mask = vec![0u8; (width * height) as usize];
+    for glyph in glyphs {
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let ox = bounds.min.x.round() as i32;
+            let oy = bounds.min.y.round() as i32;
+            outlined.draw(|x, y, coverage| {
+                let px = ox + x as i32;
+                let py = oy + y as i32;
+                if px < 0 || py < 0 || px >= width || py >= height {
+                    return;
+                }
+                let value = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let slot = &mut mask[(py * width + px) as usize];
+                *slot = (*slot).max(value);
+            });
+        }
+    }
+    Some((width as u32, height as u32, mask))
+}
+
+fn load_text_font() -> Option<ab_glyph::FontVec> {
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/PingFang.ttc", 0),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+        ("/Library/Fonts/Arial Unicode.ttf", 0),
+        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+        ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+        ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+    ];
+    CANDIDATES.iter().find_map(|&(path, index)| {
+        let bytes = std::fs::read(path).ok()?;
+        ab_glyph::FontVec::try_from_vec_and_index(bytes, index).ok()
+    })
 }
 
 fn scaled_point(point: Pos2, y_scale: f32) -> Pos2 {

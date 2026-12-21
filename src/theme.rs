@@ -79,6 +79,7 @@ fn resolve_dark(ctx: &Context, mode: Mode) -> bool {
 }
 
 // 首帧输入尚未带上系统主题时的兜底。
+#[cfg(target_os = "windows")]
 fn system_dark_registry() -> Option<bool> {
     use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -96,6 +97,14 @@ fn system_dark_registry() -> Option<bool> {
         )
     };
     (status.0 == 0).then_some(value == 0)
+}
+
+#[cfg(target_os = "macos")]
+fn system_dark_registry() -> Option<bool> {
+    use objc2_foundation::{NSUserDefaults, NSString};
+    let style = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleInterfaceStyle"))?;
+    Some(style.to_string() == "Dark")
 }
 
 fn apply(ctx: &Context, mode: Mode) {

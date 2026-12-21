@@ -5,7 +5,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 
 use egui_richedit::Position;
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 static PENDING: LazyLock<Mutex<Option<Pending>>> = LazyLock::new(Default::default);
 static EVENTS: LazyLock<Mutex<Vec<CutEvent>>> = LazyLock::new(Default::default);
@@ -66,7 +65,7 @@ pub fn consume_on_global_paste() {
     let Some(pending) = PENDING.lock().unwrap().take() else {
         return;
     };
-    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let sequence = crate::clipboard::current_sequence();
     if sequence == 0 || sequence != pending.sequence {
         return;
     }

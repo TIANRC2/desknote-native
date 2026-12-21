@@ -12,9 +12,13 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
-use windows::core::{HSTRING, w};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+#[cfg(target_os = "windows")]
+#[path = "platform/shell_win.rs"]
+mod shell;
+#[cfg(target_os = "macos")]
+#[path = "platform/shell_mac.rs"]
+mod shell;
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const REF_PREFIX: &str = "attachment://";
@@ -766,13 +770,7 @@ pub fn media_from_color_image(
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
-    let path = HSTRING::from(path.to_string_lossy().into_owned());
-    let result = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err("无法用默认应用打开文件".to_string())
-    }
+    shell::open_path(path)
 }
 
 /// 打开附件：引用附件直接用原路径；缓存附件先复制到带原文件名/扩展名的临时文件。
@@ -798,22 +796,7 @@ pub fn open_attachment_file(
 }
 
 pub fn reveal_path(path: &Path) -> Result<(), String> {
-    let params = HSTRING::from(format!("/select,\"{}\"", path.display()));
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("explorer.exe"),
-            &params,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err("无法在资源管理器中显示".to_string())
-    }
+    shell::reveal_path(path)
 }
 
 fn count_refs(html: &str) -> BTreeMap<String, u32> {
