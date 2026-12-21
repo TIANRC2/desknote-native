@@ -5299,6 +5299,8 @@ impl NativeApp {
             return;
         }
         self.tray_init = true;
+        #[cfg(target_os = "macos")]
+        crate::tray::install_reopen_handler(ctx);
         match crate::tray::AppTray::create(ctx) {
             Ok(tray) => self.tray = Some(tray),
             Err(error) => eprintln!("tray init failed: {error}"),
@@ -5306,6 +5308,7 @@ impl NativeApp {
     }
 
     fn show_root(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
         ctx.request_repaint();

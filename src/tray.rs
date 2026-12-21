@@ -100,3 +100,66 @@ impl AppTray {
         })
     }
 }
+
+/// 点击 Dock 图标时（窗口已被隐藏/关闭到后台）重新显示主窗口。
+/// winit 自己注册了 WinitApplicationDelegate 并强校验类型，不能替换；
+/// 这里在运行时给它的类追加 applicationShouldHandleReopen:hasVisibleWindows:。
+#[cfg(target_os = "macos")]
+pub fn install_reopen_handler(ctx: &eframe::egui::Context) {
+    use objc2::ffi;
+    use objc2::runtime::{AnyClass, Method};
+    use objc2::{msg_send, sel};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+
+    REOPEN_CONTEXT.with(|slot| *slot.borrow_mut() = Some(ctx.clone()));
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(delegate) = app.delegate() else {
+        return;
+    };
+    let cls: *mut AnyClass = unsafe { msg_send![&*delegate, class] };
+    let selector = sel!(applicationShouldHandleReopen:hasVisibleWindows:);
+    let template = ReopenHook::class()
+        .instance_method(selector)
+        .expect("reopen hook method missing");
+    let types = unsafe { ffi::method_getTypeEncoding(template as *const Method) };
+    // 已存在（重复初始化）时 class_addMethod 返回 false，直接忽略。
+    let _ = unsafe { ffi::class_addMethod(cls, selector, template.implementation(), types) };
+}
+
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
+#[cfg(target_os = "macos")]
+use objc2::runtime::NSObject;
+#[cfg(target_os = "macos")]
+use objc2::{define_class, ClassType};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSApplication;
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static REOPEN_CONTEXT: RefCell<Option<eframe::egui::Context>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "DesknoteNativeReopenHook"]
+    struct ReopenHook;
+
+    impl ReopenHook {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _sender: &NSApplication, _has_visible_windows: bool) -> bool {
+            push(TrayCommand::Show);
+            REOPEN_CONTEXT.with(|slot| {
+                if let Some(ctx) = slot.borrow().as_ref() {
+                    ctx.request_repaint();
+                }
+            });
+            true
+        }
+    }
+);
