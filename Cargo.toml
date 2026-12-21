@@ -14,9 +14,9 @@ serde_json = "1"
 ab_glyph = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 raw-window-handle = "0.6"
+minisign-verify = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-minisign-verify = "0.3"
 eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts", "links"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 

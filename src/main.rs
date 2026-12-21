@@ -19,10 +19,6 @@ mod shortcuts;
 mod theme;
 mod tray;
 mod ui;
-#[cfg(target_os = "windows")]
-mod update;
-#[cfg(target_os = "macos")]
-#[path = "platform/update_mac.rs"]
 mod update;
 
 fn main() -> eframe::Result {

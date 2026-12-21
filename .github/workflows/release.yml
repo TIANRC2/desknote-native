@@ -8,8 +8,79 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Test
+        run: cargo test
+
+      - name: Build native release
+        run: cargo build --release
+
+      - name: Portable zip
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $bundle = "target/release/bundle"
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          $portable = Join-Path $env:TEMP "desknote-portable"
+          Remove-Item $portable -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $portable | Out-Null
+          Copy-Item target/release/desknote-native.exe (Join-Path $portable "DesknoteNative.exe")
+          Copy-Item README.md (Join-Path $portable "README.md")
+          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath (Join-Path $bundle "Desknote_Native_$($env:VERSION)_x64-portable.zip") -Force
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" /V2 /DVERSION=${{ steps.version.outputs.version }} installer.nsi'
+
+      - name: Sign installer and write manifest fragment
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $installer = "target/release/bundle/Desknote_Native_$($env:VERSION)_x64-setup.exe"
+          npx --yes @tauri-apps/cli@2 signer sign --app-version $env:VERSION $installer
+          $signature = (Get-Content "$installer.sig" -Raw).Trim()
+          $fragment = @{
+            key = "windows-x86_64-nsis"
+            asset = Split-Path $installer -Leaf
+            signature = $signature
+          }
+          $fragment | ConvertTo-Json | Set-Content -Encoding utf8 "target/release/bundle/update-windows.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            target/release/bundle/Desknote_Native_*_x64-setup.exe
+            target/release/bundle/Desknote_Native_*_x64-portable.zip
+            target/release/bundle/update-windows.json
+
+  macos:
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -24,55 +95,75 @@ jobs:
       - name: Test
         run: cargo test
 
-      - name: Build native release
-        run: cargo build --release
+      - name: Bundle .app (ad-hoc signed)
+        run: bash scripts/bundle_mac.sh
 
-      - name: Portable zip
-        shell: pwsh
-        run: |
-          $bundle = "target/release/bundle"
-          New-Item -ItemType Directory -Force $bundle | Out-Null
-          $portable = Join-Path $env:TEMP "desknote-portable"
-          Remove-Item $portable -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force $portable | Out-Null
-          Copy-Item target/release/desknote-native.exe (Join-Path $portable "DesknoteNative.exe")
-          Copy-Item README.md (Join-Path $portable "README.md")
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath (Join-Path $bundle "Desknote_Native_${version}_x64-portable.zip") -Force
-
-      - name: Install NSIS
-        run: choco install nsis -y --no-progress
-
-      - name: Build installer
-        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" /V2 installer.nsi'
-
-      - name: Sign installer and generate latest.json
-        shell: pwsh
+      - name: Sign zip and write manifest fragment
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-          $installer = "target/release/bundle/Desknote_Native_${version}_x64-setup.exe"
-          npx --yes @tauri-apps/cli@2 signer sign --app-version $version $installer
-          $signature = (Get-Content "$installer.sig" -Raw).Trim()
-          $manifest = @{
-            version = $version
-            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            platforms = @{
-              "windows-x86_64-nsis" = @{
-                signature = $signature
-                url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/Desknote_Native_${version}_x64-setup.exe"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          zip="target/release/bundle/Desknote_Native_${version}_macOS.zip"
+          npx --yes @tauri-apps/cli@2 signer sign --app-version "$version" "$zip"
+          signature=$(tr -d '\r\n' < "$zip.sig")
+          arch=$(uname -m)
+          key=$([ "$arch" = "arm64" ] && echo darwin-aarch64 || echo darwin-x86_64)
+          asset=$(basename "$zip")
+          printf '{"key":"%s","asset":"%s","signature":"%s"}\n' "$key" "$asset" "$signature" > target/release/bundle/update-macos.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            target/release/bundle/Desknote_Native_*_macOS.zip
+            target/release/bundle/update-macos.json
+
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build latest.json
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          from datetime import datetime, timezone
+
+          version = open("Cargo.toml", encoding="utf-8").read()
+          version = version.split('version = "', 1)[1].split('"', 1)[0]
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          platforms = {}
+          for path in sorted(glob.glob("dist/update-*.json")):
+              entry = json.load(open(path, encoding="utf-8-sig"))
+              platforms[entry["key"]] = {
+                  "signature": entry["signature"],
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{entry['asset']}",
               }
-            }
+          manifest = {
+              "version": version,
+              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
           }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 latest.json
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PY
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: Desknote Native ${{ github.ref_name }}
           files: |
-            target/release/bundle/Desknote_Native_*_x64-setup.exe
-            target/release/bundle/Desknote_Native_*_x64-portable.zip
+            dist/Desknote_Native_*_x64-setup.exe
+            dist/Desknote_Native_*_x64-portable.zip
+            dist/Desknote_Native_*_macOS.zip
             latest.json

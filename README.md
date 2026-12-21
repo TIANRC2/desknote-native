@@ -126,11 +126,25 @@ bash scripts/bundle_mac.sh
 产物在 `target/release/bundle/`：
 
 - `Desknote Native.app`：ad-hoc 签名、未公证，本机自用可直接运行；分发给他人需自行 Developer ID 签名并公证。
-- `Desknote_Native_0.6.5_macOS.zip`：压缩的 .app。
-- macOS 版暂不支持应用内更新；命令行打开便笺可用 `open -n -a "Desknote Native.app" --args path/to/note.html`。
-- 本机自用构建重新编译后，系统可能把二进制当成新应用，需要在系统设置里移除旧的辅助功能/输入监控授权再重新勾选。
+- `Desknote_Native_0.6.5_macOS.zip`：压缩的 .app，也是 macOS 应用内更新的下载包。
+- 命令行打开便笺可用 `open -n -a "Desknote Native.app" --args path/to/note.html`。
+- 本机自用构建重新编译或自动更新后，系统可能把二进制当成新应用，需要在系统设置里移除旧的辅助功能/输入监控授权再重新勾选。
 
-推送 `v*` 标签时，GitHub Actions 会运行测试、构建、生成两个包并发布到 GitHub Release，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
+### 自动更新与发布
+
+应用启动时会在后台请求 `https://github.com/TIANRC2/desknote-native/releases/latest/download/latest.json`；发现新版本后底栏出现更新按钮，设置页「关于」也可手动检查、下载与重启安装。
+
+- 更新包由 minisign 签名校验：仓库 Secrets 需配置 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，公钥写在 `updater.json`。
+- 按清单里的 `platforms` 选包：Windows 用 `windows-x86_64-nsis`，macOS 用 `darwin-aarch64` / `darwin-x86_64`。
+- Windows 安装版下载 `Desknote_Native_<version>_x64-setup.exe` 后静默运行 NSIS 安装并重启；便携版不自动安装，会提示前往 Releases 下载。
+- macOS 版下载 `Desknote_Native_<version>_macOS.zip`，解压替换 `.app` 后重启；直接 `cargo run` 或未打包成 `.app` 的二进制会提示前往 Releases 下载。
+
+推送 `v*` 标签时，[.github/workflows/release.yml](.github/workflows/release.yml) 会运行测试、构建并签名 Windows 安装包与 macOS zip，汇总生成含全部平台的 `latest.json`，连同安装包、便携版与 macOS zip 一起发布到 GitHub Release。发布新版本：修改 `Cargo.toml` 的 `version`，然后
+
+```bash
+git tag v0.6.6
+git push origin v0.6.6
+```
 
 ## 项目结构
 
@@ -144,7 +158,7 @@ bash scripts/bundle_mac.sh
 - `src/clipboard.rs` — 系统剪贴板多格式读写与临时文件。
 - `src/history.rs`、`src/panel.rs`、`src/hotkeys.rs` — 剪贴板历史、剪贴栏面板与全局热键。
 - `src/autoadd.rs`、`src/deletepaste.rs` — 自动添加、用后即移除与粘贴后删除原文。
-- `src/tray.rs`、`src/hud.rs`、`src/instance.rs`、`src/settings.rs`、`src/update.rs` — 系统托盘、状态提示、单实例、设置读写与自动更新。
+- `src/tray.rs`、`src/hud.rs`、`src/instance.rs`、`src/settings.rs`、`src/update.rs` — 系统托盘、状态提示、单实例、设置读写与自动更新（`src/update.rs` 负责检查、版本比较、签名校验，下载与安装分别在 `platform/update_win.rs`、`platform/update_mac.rs`）。
 - `src/platform/` — 平台实现：`*_win.rs`（Win32）与 `*_mac.rs`（AppKit / CoreGraphics / NSPasteboard / 原生控件悬浮层）。
 
 ## 实测内存
@@ -165,3 +179,4 @@ bash scripts/bundle_mac.sh
 - 热键录制支持 Win 修饰键，但系统保留的 Win 组合键仍可能被 Windows 拦截。
 - 便笺保存为单个 HTML 文件，不是笔记库，没有账号、同步或 Markdown。单独保存的附件依赖本地缓存；移动或重命名便笺后，在应用里重新打开一次以更新索引。
 - 多图复制不写位图，只认位图、不认文件列表的老应用拿不到全部图片。
+- macOS 版目前是 ad-hoc 签名，每次自动更新替换 `.app` 后需要到系统设置里重新授予辅助功能与输入监控权限；正式对外分发需改用 Developer ID 签名并公证。
