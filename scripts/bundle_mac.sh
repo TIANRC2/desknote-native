@@ -62,7 +62,7 @@ else
     DIR=$(mktemp -d)
     KEYCHAIN="$DIR/sign.keychain-db"
     trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -rf "$DIR"' EXIT
-    printf '%s' "$MACOS_CERT_P12_BASE64" | base64 -d > "$DIR/cert.p12"
+    printf '%s' "$MACOS_CERT_P12_BASE64" | base64 -D > "$DIR/cert.p12"
     security create-keychain -p desknote "$KEYCHAIN"
     security set-keychain-settings "$KEYCHAIN"
     security unlock-keychain -p desknote "$KEYCHAIN"
