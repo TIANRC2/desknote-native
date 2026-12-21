@@ -345,8 +345,7 @@ impl AttachmentStore {
 }
 
 fn app_data_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("com.desknote.app"))
+    crate::settings::data_dir()
 }
 
 pub fn mime_of(bytes: &[u8], name: &str) -> String {

@@ -11,6 +11,10 @@ mod imp;
 #[path = "platform/settings_mac.rs"]
 mod imp;
 
+pub fn data_dir() -> Option<PathBuf> {
+    imp::data_dir()
+}
+
 fn settings_path() -> Option<PathBuf> {
     Some(imp::data_dir()?.join("settings.json"))
 }
