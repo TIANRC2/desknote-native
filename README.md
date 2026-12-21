@@ -145,7 +145,7 @@ openssl pkcs12 -export -inkey desknote.key -in desknote.crt \
 导出时设置密码；若用 OpenSSL 3 且在 `security import` 时报算法不支持，可加 `-legacy` 重新导出。
 
 - CI：仓库 Secrets 配置 `MACOS_CERT_P12_BASE64`（`base64 -i desknote.p12 | tr -d '\n'`）和 `MACOS_CERT_PASSWORD`（导出 p12 时设的密码）。
-- 本机：`export MACOS_CERT_P12_BASE64="$(base64 -i desknote.p12 | tr -d '\n')"`、`export MACOS_CERT_PASSWORD='...'` 后再运行 `bash scripts/bundle_mac.sh`。
+- 本机：`export MACOS_CERT_P12_BASE64="$(base64 -i desknote.p12 | tr -d '\n')"`、`export MACOS_CERT_PASSWORD='...'` 后再运行 `bash scripts/bundle_mac.sh`；脚本会调用 `sudo` 把该证书加入系统钥匙串的代码签名信任（需要输入管理员密码），并把临时钥匙串加入签名搜索列表后再恢复。
 
 ### 自动更新与发布
 
