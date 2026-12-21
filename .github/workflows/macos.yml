@@ -1,0 +1,30 @@
+name: macOS
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Bundle .app (ad-hoc signed)
+        run: bash scripts/bundle_mac.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desknote-native-macos
+          path: target/release/bundle/*.zip
