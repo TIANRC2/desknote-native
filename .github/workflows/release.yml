@@ -95,7 +95,10 @@ jobs:
       - name: Test
         run: cargo test
 
-      - name: Bundle .app (ad-hoc signed)
+      - name: Bundle .app
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: bash scripts/bundle_mac.sh
 
       - name: Sign zip and write manifest fragment

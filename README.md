@@ -125,10 +125,27 @@ bash scripts/bundle_mac.sh
 
 产物在 `target/release/bundle/`：
 
-- `Desknote Native.app`：ad-hoc 签名、未公证，本机自用可直接运行；分发给他人需自行 Developer ID 签名并公证。
+- `Desknote Native.app`：未公证。配置了固定的自签名证书（见下文）时用该证书签名；未配置时退回 ad-hoc，本机自用可直接运行。
 - `Desknote_Native_0.6.5_macOS.zip`：压缩的 .app，也是 macOS 应用内更新的下载包。
 - 命令行打开便笺可用 `open -n -a "Desknote Native.app" --args path/to/note.html`。
-- 本机自用构建重新编译或自动更新后，系统可能把二进制当成新应用，需要在系统设置里移除旧的辅助功能/输入监控授权再重新勾选。
+- 固定证书签名时，首次安装后授权一次辅助功能/输入监控，后续自动更新会保留授权；ad-hoc 签名则每次重新编译或自动更新后都要重新授予。分发给他人仍需 Developer ID 签名并公证。
+
+固定自签名证书只需生成一次（证书和私钥不要提交进仓库）：
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 7300 \
+  -keyout desknote.key -out desknote.crt -subj "/CN=Desknote Self Signed" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=critical,codeSigning"
+openssl pkcs12 -export -inkey desknote.key -in desknote.crt \
+  -name "Desknote Self Signed" -out desknote.p12
+```
+
+导出时设置密码；若用 OpenSSL 3 且在 `security import` 时报算法不支持，可加 `-legacy` 重新导出。
+
+- CI：仓库 Secrets 配置 `MACOS_CERT_P12_BASE64`（`base64 -i desknote.p12 | tr -d '\n'`）和 `MACOS_CERT_PASSWORD`（导出 p12 时设的密码）。
+- 本机：`export MACOS_CERT_P12_BASE64="$(base64 -i desknote.p12 | tr -d '\n')"`、`export MACOS_CERT_PASSWORD='...'` 后再运行 `bash scripts/bundle_mac.sh`。
 
 ### 自动更新与发布
 
@@ -179,4 +196,4 @@ git push origin v0.6.6
 - 热键录制支持 Win 修饰键，但系统保留的 Win 组合键仍可能被 Windows 拦截。
 - 便笺保存为单个 HTML 文件，不是笔记库，没有账号、同步或 Markdown。单独保存的附件依赖本地缓存；移动或重命名便笺后，在应用里重新打开一次以更新索引。
 - 多图复制不写位图，只认位图、不认文件列表的老应用拿不到全部图片。
-- macOS 版目前是 ad-hoc 签名，每次自动更新替换 `.app` 后需要到系统设置里重新授予辅助功能与输入监控权限；正式对外分发需改用 Developer ID 签名并公证。
+- macOS 版未公证，对外分发会被 Gatekeeper 拦截；正式分发需改用 Developer ID 签名并公证。未配置固定自签名证书时每次自动更新替换 `.app` 后需要到系统设置里重新授予辅助功能与输入监控权限。

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# 构建 macOS .app 包（本机自用、ad-hoc 签名、不公证）并打 zip 到 target/release/bundle。
+# 构建 macOS .app 包并打 zip 到 target/release/bundle。
+# 配置 MACOS_CERT_P12_BASE64 + MACOS_CERT_PASSWORD（固定的自签名证书）时用证书签名，
+# 更新后 macOS 仍认作同一应用，保留辅助功能/输入监控授权；未配置时退回 ad-hoc。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -52,8 +54,29 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# ad-hoc 签名：本机自用可运行；没有 Developer ID 时不要对外分发。
-codesign --force --sign - "$APP"
+if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
+    # shortcut: 未配置固定证书时退回 ad-hoc，每次更新后需重新授权
+    codesign --force --sign - "$APP"
+    echo "signed: ad-hoc"
+else
+    DIR=$(mktemp -d)
+    KEYCHAIN="$DIR/sign.keychain-db"
+    trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -rf "$DIR"' EXIT
+    printf '%s' "$MACOS_CERT_P12_BASE64" | base64 -d > "$DIR/cert.p12"
+    security create-keychain -p desknote "$KEYCHAIN"
+    security set-keychain-settings "$KEYCHAIN"
+    security unlock-keychain -p desknote "$KEYCHAIN"
+    security import "$DIR/cert.p12" -k "$KEYCHAIN" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign -A >/dev/null
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k desknote "$KEYCHAIN" >/dev/null
+    # 自签名证书未加入系统信任，-v 会过滤掉且 codesign 不认名称，只能用 SHA-1 指定身份
+    IDENTITY=$(security find-identity -p codesigning "$KEYCHAIN" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(.*\)".*/\1 \2/p' | head -1)
+    if [ -z "$IDENTITY" ]; then
+        echo "error: 证书导入失败，找不到可用的代码签名身份" >&2
+        exit 1
+    fi
+    codesign --force --sign "${IDENTITY%% *}" --keychain "$KEYCHAIN" --timestamp=none "$APP"
+    echo "signed: ${IDENTITY#* }"
+fi
 
 mkdir -p "$BUNDLE"
 ditto -c -k --keepParent "$APP" "$ZIP"
