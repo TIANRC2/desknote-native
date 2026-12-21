@@ -61,8 +61,6 @@ if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
 else
     DIR=$(mktemp -d)
     KEYCHAIN="$DIR/sign.keychain-db"
-    TRUSTED=0
-    CERT_SHA1=""
     ORIGINAL_KEYCHAINS=()
     while IFS= read -r keychain; do
         keychain="${keychain#"${keychain%%[![:space:]]*}"}"
@@ -71,12 +69,6 @@ else
         ORIGINAL_KEYCHAINS+=("$keychain")
     done < <(security list-keychain -d user)
     cleanup() {
-        if [ "$TRUSTED" = 1 ]; then
-            sudo security remove-trusted-cert -d "$DIR/cert.pem" 2>/dev/null || true
-            if [ -n "$CERT_SHA1" ]; then
-                sudo security delete-certificate -Z "$CERT_SHA1" /Library/Keychains/System.keychain 2>/dev/null || true
-            fi
-        fi
         if [ "${#ORIGINAL_KEYCHAINS[@]}" -gt 0 ]; then
             security list-keychain -d user -s "${ORIGINAL_KEYCHAINS[@]}" 2>/dev/null || true
         fi
@@ -89,14 +81,12 @@ else
     security unlock-keychain -p desknote "$KEYCHAIN"
     security import "$DIR/cert.p12" -k "$KEYCHAIN" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign -A >/dev/null
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k desknote "$KEYCHAIN" >/dev/null
-    # 自签名证书默认不受信任，codesign 只使用受信任身份；临时写入系统代码签名信任设置
+    # 自签名证书默认不受信任，codesign 只使用受信任身份；写入系统代码签名信任设置
     security find-certificate -a -p "$KEYCHAIN" > "$DIR/cert.pem"
-    sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$DIR/cert.pem"
-    TRUSTED=1
+    sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$DIR/cert.pem" 2>/dev/null || true
     # codesign 只在钥匙串搜索列表中查找身份
     security list-keychain -d user -s "$KEYCHAIN" "${ORIGINAL_KEYCHAINS[@]}"
     IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(.*\)".*/\1 \2/p' | head -1)
-    CERT_SHA1="${IDENTITY%% *}"
     if [ -z "$IDENTITY" ]; then
         echo "error: 证书导入失败，找不到可用的代码签名身份" >&2
         exit 1
