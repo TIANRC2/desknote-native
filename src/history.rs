@@ -146,8 +146,22 @@ pub fn deliver_to_foreground() -> Result<(), String> {
     }
     match deliver_entry_to_pid(&entry, target) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_clipboard(&entry),
+        Err(_) => fallback_after_failed_paste(&entry),
     }
+}
+
+/// Fallback when synthetic paste failed; without Accessibility, prompt the user and say why.
+fn fallback_after_failed_paste(entry: &HistoryEntry) -> Result<(), String> {
+    if !hotkeys::can_synthesize_paste() {
+        #[cfg(target_os = "macos")]
+        crate::settings::request_accessibility_prompt();
+        let result = fallback_clipboard(entry);
+        if result.is_ok() {
+            crate::hud::status("需要辅助功能权限，已复制到剪贴板");
+        }
+        return result;
+    }
+    fallback_clipboard(entry)
 }
 
 pub fn deliver_entry_to_target(
@@ -170,7 +184,7 @@ pub fn deliver_entry_to_target(
     }
     match deliver_entry_to_pid(entry, pid) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_clipboard(entry),
+        Err(_) => fallback_after_failed_paste(entry),
     }
 }
 

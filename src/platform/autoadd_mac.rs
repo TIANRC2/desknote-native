@@ -1,9 +1,9 @@
 //! macOS clipboard reads (NSPasteboard) for auto-add; keyboard state via CoreGraphics.
 
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
@@ -24,17 +24,33 @@ pub fn start(ctx: eframe::egui::Context) {
     reload_settings();
     *CTX.lock().unwrap() = Some(ctx);
     install_paste_tap();
-    std::thread::spawn(move || loop {
-        poll_tick();
-        sleep(Duration::from_millis(50));
+    std::thread::spawn(move || {
+        let mut next_tap_try = Instant::now();
+        loop {
+            // Input Monitoring can be granted after launch; retry so the tap works without a restart.
+            if !TAP_ACTIVE.load(Ordering::SeqCst)
+                && Instant::now() >= next_tap_try
+                && crate::settings::input_monitoring_trusted()
+            {
+                next_tap_try = Instant::now() + Duration::from_secs(2);
+                install_paste_tap();
+            }
+            poll_tick();
+            sleep(Duration::from_millis(50));
+        }
     });
 }
 
 const KEY_CODE_V: u16 = 0x09;
 
+static TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Listen-only keyboard event tap detecting the user's Cmd+V (requires Input Monitoring).
 /// Without permission the tap never starts and paste-consumption features degrade gracefully.
 fn install_paste_tap() {
+    if TAP_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(|| {
         let mask = (1u64 << CGEventType::KeyDown.0) | (1u64 << CGEventType::KeyUp.0);
         let Some(tap) = (unsafe {
@@ -47,16 +63,20 @@ fn install_paste_tap() {
                 std::ptr::null_mut(),
             )
         }) else {
+            TAP_ACTIVE.store(false, Ordering::SeqCst);
             return;
         };
         let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+            TAP_ACTIVE.store(false, Ordering::SeqCst);
             return;
         };
         let Some(run_loop) = CFRunLoop::current() else {
+            TAP_ACTIVE.store(false, Ordering::SeqCst);
             return;
         };
         run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         CFRunLoop::run();
+        TAP_ACTIVE.store(false, Ordering::SeqCst);
         drop(source);
         drop(tap);
     });

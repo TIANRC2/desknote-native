@@ -28,7 +28,7 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "clip
 objc2 = { version = "0.6", features = ["alloc"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSFileManager", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGlassEffectView", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSScreen", "NSSegmentedControl", "NSStatusBar", "NSStatusItem", "NSSwitch", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "CFMachPort", "CFString"] }
+objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "CFMachPort", "CFString", "CFDictionary", "CFNumber"] }
 objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 objc2-application-services = { version = "0.3", features = ["AXUIElement"] }
 global-hotkey = "0.11"

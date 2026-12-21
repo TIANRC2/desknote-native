@@ -114,6 +114,11 @@ pub fn open_accessibility_settings() {
 }
 
 #[cfg(target_os = "macos")]
+pub fn request_accessibility_prompt() {
+    imp::request_accessibility_prompt();
+}
+
+#[cfg(target_os = "macos")]
 pub fn input_monitoring_trusted() -> bool {
     imp::input_monitoring_trusted()
 }

@@ -4,6 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use objc2_app_kit::NSWorkspace;
+use objc2_application_services::{
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
+};
+use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{CGPreflightListenEventAccess, CGRequestListenEventAccess};
 use objc2_foundation::{NSString, NSURL};
 
@@ -66,10 +70,20 @@ fn open_settings_url(url: &str) {
 }
 
 pub fn accessibility_trusted() -> bool {
-    unsafe { objc2_application_services::AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Ask the system to show the Accessibility prompt; this also registers the app in the list.
+pub fn request_accessibility_prompt() -> bool {
+    let keys = [unsafe { kAXTrustedCheckOptionPrompt }];
+    let values = [CFBoolean::new(true)];
+    let options = CFDictionary::from_slices(&keys, &values);
+    let options: &CFDictionary = options.as_ref();
+    unsafe { AXIsProcessTrustedWithOptions(Some(options)) }
 }
 
 pub fn open_accessibility_settings() {
+    request_accessibility_prompt();
     open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
