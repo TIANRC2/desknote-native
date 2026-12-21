@@ -146,7 +146,7 @@ fn check_worker(endpoint: &str) {
             eprintln!("update check failed: {error}");
             state.checked = false;
             state.release = None;
-            state.error = Some("检查更新失败，请检查网络".to_string());
+            state.error = Some(format!("检查更新失败：{error}"));
         }
     }
     drop(state);
@@ -321,10 +321,13 @@ fn parse_manifest(body: &str) -> Result<Release, String> {
         .map(|version| version.trim().trim_start_matches('v'))
         .filter(|version| !version.is_empty())
         .ok_or_else(|| "更新信息缺少版本号".to_string())?;
-    let platform = value
-        .get("platforms")
-        .and_then(|platforms| imp::platform_keys().iter().find_map(|key| platforms.get(*key)))
-        .unwrap_or(&value);
+    let platform = match value.get("platforms") {
+        Some(platforms) => imp::platform_keys()
+            .iter()
+            .find_map(|key| platforms.get(*key))
+            .ok_or_else(|| "当前系统架构暂无可用更新包，请前往 Releases 手动下载".to_string())?,
+        None => &value,
+    };
     let url = platform
         .get("url")
         .and_then(Value::as_str)
@@ -524,7 +527,8 @@ mod tests {
         assert_eq!(release.url, "https://example.test/setup.exe");
         assert_eq!(release.signature, "sig");
         assert!(parse_manifest("{\"version\":\"1.0.0\",\"url\":\"http://x/a.exe\",\"signature\":\"s\"}").is_err());
-        assert!(parse_manifest(r#"{"version":"1.0.0","platforms":{"other":{"url":"https://x/a","signature":"s"}}}"#).is_err());
+        let error = parse_manifest(r#"{"version":"1.0.0","platforms":{"other":{"url":"https://x/a","signature":"s"}}}"#).unwrap_err();
+        assert!(error.contains("当前系统架构暂无可用更新包"), "{error}");
     }
 
     #[test]
