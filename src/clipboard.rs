@@ -174,10 +174,37 @@ fn write_formats(
     image_paths: &[Option<PathBuf>],
     file_paths: &[PathBuf],
 ) -> Result<(), String> {
+    // 纯文本再带 HTML 会让 Word 走 HTML 粘贴，套用自己的段落样式产生多余缩进；
+    // 只给纯文本，Word 就会按记事本同样的纯文本路径粘贴。
+    let html = if is_plain_text_only(html) { "" } else { html };
     let _guard = io_lock();
     imp::write_formats(html, text, images, image_paths, file_paths)?;
     WRITTEN_SEQ.store(imp::current_sequence(), Ordering::Relaxed);
     Ok(())
+}
+
+fn is_plain_text_only(html: &str) -> bool {
+    if html.contains("<p></p>") {
+        return false;
+    }
+    let mut rest = html;
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("<p>")
+            .or_else(|| rest.strip_prefix("</p>"))
+            .or_else(|| rest.strip_prefix("<br>"))
+        {
+            rest = after;
+            continue;
+        }
+        let Some(next) = rest.find('<') else {
+            return true;
+        };
+        if next == 0 {
+            return false;
+        }
+        rest = &rest[next..];
+    }
 }
 
 pub(crate) fn current_sequence() -> u32 {
@@ -347,6 +374,15 @@ mod tests {
         let second = unique_path(&dir, "报告.pdf");
         assert_eq!(second.file_name().unwrap(), "报告 (2).pdf");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_plain_text_only_html() {
+        assert!(is_plain_text_only("<p>第一行</p><p>第二行</p>"));
+        assert!(is_plain_text_only("<p>未闭合 &amp; 转义</p>"));
+        assert!(!is_plain_text_only("<p><strong>粗体</strong></p>"));
+        assert!(!is_plain_text_only("<p>a<img src=\"attachment://0123456789abcdef\"></p>"));
+        assert!(!is_plain_text_only("<p>a</p><p></p><p>b</p>"));
     }
 
     #[test]

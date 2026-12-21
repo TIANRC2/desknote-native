@@ -608,19 +608,16 @@ impl NoteDoc {
         if text.is_empty() {
             return false;
         }
-        let mut cells = Vec::new();
-        for (index, line) in text.split('\n').enumerate() {
-            if index > 0 {
-                cells.push(Cell::Text('\n', Marks::default(), Some(id)));
-            }
-            for ch in line.chars() {
-                cells.push(Cell::Text(ch, Marks::default(), Some(id)));
-            }
-        }
-        if cells.is_empty() {
-            return false;
-        }
         self.snapshot();
+        let mut lines = text.split('\n').map(|line| Paragraph {
+            cells: line
+                .chars()
+                .map(|ch| Cell::Text(ch, Marks::default(), Some(id)))
+                .collect(),
+        });
+        let Some(first) = lines.next() else {
+            return false;
+        };
         let empty_last = self
             .paragraphs
             .last()
@@ -630,10 +627,11 @@ impl NoteDoc {
                 .last_mut()
                 .unwrap()
                 .cells
-                .extend(cells);
+                .extend(first.cells);
         } else {
-            self.paragraphs.push(Paragraph { cells });
+            self.paragraphs.push(first);
         }
+        self.paragraphs.extend(lines);
         true
     }
 
@@ -1626,9 +1624,12 @@ mod tests {
     fn auto_added_cells_follow_append_and_remove_rules() {
         let mut doc = NoteDoc::empty();
         assert!(doc.append_auto_text(7, "第一行\n第二行"));
-        assert_eq!(doc.to_html(), "<p>第一行<br>第二行</p>");
+        assert_eq!(doc.to_html(), "<p>第一行</p><p>第二行</p>");
         assert!(doc.append_auto_text(8, "下一条"));
-        assert_eq!(doc.to_html(), "<p>第一行<br>第二行</p><p>下一条</p>");
+        assert_eq!(
+            doc.to_html(),
+            "<p>第一行</p><p>第二行</p><p>下一条</p>"
+        );
         assert!(doc.remove_auto(7));
         assert_eq!(doc.to_html(), "<p>下一条</p>");
 
