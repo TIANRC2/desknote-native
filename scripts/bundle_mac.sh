@@ -63,6 +63,13 @@ else
     KEYCHAIN="$DIR/sign.keychain-db"
     TRUSTED=0
     CERT_SHA1=""
+    ORIGINAL_KEYCHAINS=()
+    while IFS= read -r keychain; do
+        keychain="${keychain#"${keychain%%[![:space:]]*}"}"
+        keychain="${keychain#\"}"
+        keychain="${keychain%\"}"
+        ORIGINAL_KEYCHAINS+=("$keychain")
+    done < <(security list-keychain -d user)
     cleanup() {
         if [ "$TRUSTED" = 1 ]; then
             sudo security remove-trusted-cert -d "$DIR/cert.pem" 2>/dev/null || true
@@ -70,7 +77,9 @@ else
                 sudo security delete-certificate -Z "$CERT_SHA1" /Library/Keychains/System.keychain 2>/dev/null || true
             fi
         fi
-        security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+        if [ "${#ORIGINAL_KEYCHAINS[@]}" -gt 0 ]; then
+            security list-keychain -d user -s "${ORIGINAL_KEYCHAINS[@]}" 2>/dev/null || true
+        fi
         rm -rf "$DIR"
     }
     trap cleanup EXIT
@@ -84,13 +93,15 @@ else
     security find-certificate -a -p "$KEYCHAIN" > "$DIR/cert.pem"
     sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$DIR/cert.pem"
     TRUSTED=1
+    # codesign 只在钥匙串搜索列表中查找身份
+    security list-keychain -d user -s "$KEYCHAIN" "${ORIGINAL_KEYCHAINS[@]}"
     IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(.*\)".*/\1 \2/p' | head -1)
     CERT_SHA1="${IDENTITY%% *}"
     if [ -z "$IDENTITY" ]; then
         echo "error: 证书导入失败，找不到可用的代码签名身份" >&2
         exit 1
     fi
-    codesign --force --sign "${IDENTITY%% *}" --keychain "$KEYCHAIN" --timestamp=none "$APP"
+    codesign --force --sign "${IDENTITY%% *}" --timestamp=none "$APP"
     echo "signed: ${IDENTITY#* }"
 fi
 
