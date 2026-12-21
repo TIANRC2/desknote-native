@@ -106,7 +106,7 @@ pub fn install(archive: &Path) -> Result<(), String> {
     let backup = parent.join(".DesknoteNative-old");
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&backup);
-    fs::create_dir_all(&staging).map_err(|error| format!("无法创建更新目录：{error}"))?;
+    fs::create_dir_all(&staging).map_err(update_dir_error)?;
     let status = Command::new("/usr/bin/ditto")
         .args(["-x", "-k"])
         .arg(archive)
@@ -142,6 +142,16 @@ pub fn install(archive: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn update_dir_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+        format!(
+            "无法创建更新目录：当前应用运行在只读位置（通常是直接从下载目录或磁盘镜像打开，被 macOS 隔离运行），请先将「Desknote Native.app」拖到「应用程序」文件夹，再重新打开后更新（{error}）"
+        )
+    } else {
+        format!("无法创建更新目录：{error}")
+    }
+}
+
 fn app_bundle(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find(|ancestor| ancestor.extension().and_then(|ext| ext.to_str()) == Some("app"))
@@ -168,6 +178,15 @@ mod tests {
             Some(PathBuf::from("/Applications/Desknote Native.app"))
         );
         assert_eq!(app_bundle(Path::new("/Users/me/target/release/desknote-native")), None);
+    }
+
+    #[test]
+    fn explains_read_only_update_dir() {
+        let message = update_dir_error(std::io::Error::from_raw_os_error(30));
+        assert!(message.contains("应用程序"));
+        assert!(message.contains("Desknote Native.app"));
+        let other = update_dir_error(std::io::Error::from_raw_os_error(13));
+        assert!(!other.contains("应用程序"));
     }
 
     #[test]
