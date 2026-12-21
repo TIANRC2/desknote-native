@@ -191,6 +191,13 @@ git push origin v0.6.8
 
 已做的优化：剪贴栏视口只在显示时创建、隐藏后由 egui 关闭；图片查看器纹理长边上限 2048；便笺切换/关闭时释放缩略图纹理；系统字体通过 mmap 加载。约 41 MB 的基线主要是 OpenGL/驱动上下文、egui 字体图集、托盘与全局热键等固定开销。
 
+macOS 26（arm64）2026-12-21 实测（release 构建、单进程，winit + wgpu/Metal；Physical footprint 取自 `footprint`，RSS 取自 `ps`）：
+
+| 场景 | Physical footprint | RSS | 说明 |
+| --- | --- | --- | --- |
+| 空白便笺，单窗口打开 | ≈ 161–162 MB | ≈ 122 MiB | 启动后稳定值 |
+| 关闭窗口，后台运行 | ≈ 97–101 MB | ≈ 122 MiB | 隐藏窗口后释放约 60 MB 渲染资源（Metal surface/纹理），后台空闲 CPU 0%；托盘、全局热键、剪贴栏与自动添加/剪贴板轮询线程继续工作 |
+
 ## 已知限制
 
 - 热键录制支持 Win 修饰键，但系统保留的 Win 组合键仍可能被 Windows 拦截。
