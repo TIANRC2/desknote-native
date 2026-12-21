@@ -86,6 +86,7 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 
 ## 运行要求
 
+- **macOS 26+**（Tahoe，Apple Silicon / Intel）：顶部工具栏与各按钮/开关/分段控件使用 AppKit 原生控件（NSButton/NSSwitch/NSSegmentedControl，macOS 26 自动呈现液态玻璃外观）；剪贴板、全局热键、托盘与单实例通过 AppKit/CoreGraphics（`objc2`）调用。首次使用全局热键投递与「用后即移除」需要在「系统设置 → 隐私与安全性」里授权**辅助功能**与**输入监控**（设置页会显示状态与「去授权」按钮）；未授权时热键投递会退回为复制到剪贴板，自动添加仍可用。
 - Windows 10/11 x64。剪贴板多格式、全局热键、托盘与单实例均直接使用 Win32 API，其他平台暂不支持。
 - 无需 WebView2，无需安装任何运行时。
 
@@ -115,6 +116,20 @@ makensis installer.nsi
 - `Desknote_Native_0.6.5_x64-setup.exe`：NSIS 安装包，安装到 `%LOCALAPPDATA%\Programs\Desknote Native`，可选开始菜单/桌面快捷方式并带卸载项。
 - `Desknote_Native_0.6.5_x64-portable.zip`：便携版（`DesknoteNative.exe` + `README.md`）。
 
+macOS 构建（需要 macOS 26 SDK，无需 Xcode，Command Line Tools 即可）：
+
+```bash
+cargo test
+bash scripts/bundle_mac.sh
+```
+
+产物在 `target/release/bundle/`：
+
+- `Desknote Native.app`：ad-hoc 签名、未公证，本机自用可直接运行；分发给他人需自行 Developer ID 签名并公证。
+- `Desknote_Native_0.6.5_macOS.zip`：压缩的 .app。
+- macOS 版暂不支持应用内更新；命令行打开便笺可用 `open -n -a "Desknote Native.app" --args path/to/note.html`。
+- 本机自用构建重新编译后，系统可能把二进制当成新应用，需要在系统设置里移除旧的辅助功能/输入监控授权再重新勾选。
+
 推送 `v*` 标签时，GitHub Actions 会运行测试、构建、生成两个包并发布到 GitHub Release，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ## 项目结构
@@ -130,6 +145,7 @@ makensis installer.nsi
 - `src/history.rs`、`src/panel.rs`、`src/hotkeys.rs` — 剪贴板历史、剪贴栏面板与全局热键。
 - `src/autoadd.rs`、`src/deletepaste.rs` — 自动添加、用后即移除与粘贴后删除原文。
 - `src/tray.rs`、`src/hud.rs`、`src/instance.rs`、`src/settings.rs`、`src/update.rs` — 系统托盘、状态提示、单实例、设置读写与自动更新。
+- `src/platform/` — 平台实现：`*_win.rs`（Win32）与 `*_mac.rs`（AppKit / CoreGraphics / NSPasteboard / 原生控件悬浮层）。
 
 ## 实测内存
 
