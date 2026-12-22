@@ -35,7 +35,7 @@ pub enum OverviewAction {
 struct NoteEntry {
     path: PathBuf,
     title: String,
-    modified: SystemTime,
+    created: SystemTime,
     preview: String,
     first_image: Option<String>,
 }
@@ -391,7 +391,7 @@ impl Overview {
                                     let path = entry.path.clone();
                                     let title = entry.title.clone();
                                     let preview = entry.preview.clone();
-                                    let modified = entry.modified;
+                                    let created = entry.created;
                                     let first_image = entry.first_image.clone();
                                     let col = slot % cols;
                                     let row = slot / cols;
@@ -426,7 +426,7 @@ impl Overview {
 
                                     let has_check = self.selecting || selected;
                                     let title_x = head_rect.min.x + 2.0 + if has_check { 24.0 } else { 0.0 };
-                                    let when = format_when(modified);
+                                    let when = format_when(created);
                                     let when_w = ui::text_width(&*ui, &when, FontId::proportional(11.5));
                                     let title_max = (head_rect.max.x - 2.0 - title_x - when_w - 8.0).max(20.0);
                                     let title_color = if hovered || menu_open {
@@ -1184,19 +1184,20 @@ fn scan_notes(dir: &Path) -> Result<Vec<NoteEntry>, String> {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let modified = item
+        let created = item
             .metadata()
-            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
             .unwrap_or(UNIX_EPOCH);
         entries.push(NoteEntry {
             path,
             title,
-            modified,
+            created,
             preview,
             first_image,
         });
     }
-    entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+    entries.sort_by(|a, b| b.created.cmp(&a.created));
     entries.truncate(MAX_NOTES);
     Ok(entries)
 }
@@ -1345,7 +1346,7 @@ mod tests {
         overview.entries = vec![NoteEntry {
             path: path.clone(),
             title: "便笺".into(),
-            modified: SystemTime::now(),
+            created: SystemTime::now(),
             preview: "正文".into(),
             first_image: None,
         }];
