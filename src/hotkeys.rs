@@ -12,14 +12,12 @@ mod imp;
 #[path = "platform/hotkeys_mac.rs"]
 mod imp;
 
-pub const DEFAULT_COPY: &str = "Ctrl+Alt+Shift+C";
 pub const DEFAULT_PASTE: &str = "Ctrl+Alt+Shift+V";
 pub const DEFAULT_OPEN: &str = "Ctrl+Alt+Shift+B";
 pub const DEFAULT_SHOW: &str = "Ctrl+Alt+Shift+N";
 
 #[derive(Clone, Copy, Debug)]
 pub enum HotkeyCommand {
-    Copy,
     Paste,
     Open,
     Show,
@@ -27,7 +25,6 @@ pub enum HotkeyCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hotkeys {
-    pub copy: String,
     pub paste: String,
     pub open: String,
     pub show: String,
@@ -36,7 +33,6 @@ pub struct Hotkeys {
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
-            copy: DEFAULT_COPY.to_string(),
             paste: DEFAULT_PASTE.to_string(),
             open: DEFAULT_OPEN.to_string(),
             show: DEFAULT_SHOW.to_string(),
@@ -49,7 +45,6 @@ impl Default for Hotkeys {
 pub(crate) const SYNTH_MARK: i64 = 0x4445_534B;
 
 static COMMANDS: LazyLock<Mutex<Vec<HotkeyCommand>>> = LazyLock::new(Default::default);
-static COPY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static DESIRED: LazyLock<Mutex<Option<Hotkeys>>> = LazyLock::new(Default::default);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -58,32 +53,7 @@ pub fn take_commands() -> Vec<HotkeyCommand> {
 }
 
 fn push(command: HotkeyCommand) {
-    if matches!(command, HotkeyCommand::Copy) {
-        COPY_REQUESTED.store(true, Ordering::SeqCst);
-    }
     COMMANDS.lock().unwrap().push(command);
-}
-
-pub fn copy_requested() -> bool {
-    COPY_REQUESTED.load(Ordering::SeqCst)
-}
-
-pub fn take_copy() -> bool {
-    COPY_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-fn setting(key: &str, default: &str) -> String {
-    settings::load()
-        .get(key)
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(default)
-        .to_string()
-}
-
-pub fn copy_hotkey() -> String {
-    setting("desknote.hotkey.copy", DEFAULT_COPY)
 }
 
 pub fn load() -> Hotkeys {
@@ -97,7 +67,6 @@ pub fn load() -> Hotkeys {
             .to_string()
     };
     Hotkeys {
-        copy: read("desknote.hotkey.copy", DEFAULT_COPY),
         paste: read("desknote.hotkey.paste", DEFAULT_PASTE),
         open: read("desknote.hotkey.open", DEFAULT_OPEN),
         show: read("desknote.hotkey.show", DEFAULT_SHOW),
@@ -105,7 +74,7 @@ pub fn load() -> Hotkeys {
 }
 
 pub fn validate(hotkeys: &Hotkeys) -> Result<(), String> {
-    let values = [&hotkeys.copy, &hotkeys.paste, &hotkeys.open, &hotkeys.show];
+    let values = [&hotkeys.paste, &hotkeys.open, &hotkeys.show];
     for value in values {
         if !imp::valid(value) {
             return Err(format!("无法识别快捷键：{value}"));

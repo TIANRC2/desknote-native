@@ -1,4 +1,4 @@
-//! 可录制的便笺窗口快捷键（与四个全局热键一起展示在「更多 → 快捷键」面板里）。
+//! 可录制的便笺窗口快捷键（与三个全局热键一起展示在「更多 → 快捷键」面板里）。
 //! 组合键统一存成 `Ctrl+Shift+O` 这种跨平台写法，展示时由 hotkeys::display 按平台转换。
 
 use std::sync::{LazyLock, Mutex};
@@ -20,11 +20,14 @@ pub enum ShortcutAction {
     ZoomReset,
     Undo,
     Redo,
+    Cut,
+    Copy,
+    Paste,
     SelectAll,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 12] = [
+    pub const ALL: [ShortcutAction; 15] = [
         ShortcutAction::NewWindow,
         ShortcutAction::Open,
         ShortcutAction::Save,
@@ -36,6 +39,9 @@ impl ShortcutAction {
         ShortcutAction::ZoomReset,
         ShortcutAction::Undo,
         ShortcutAction::Redo,
+        ShortcutAction::Cut,
+        ShortcutAction::Copy,
+        ShortcutAction::Paste,
         ShortcutAction::SelectAll,
     ];
 
@@ -52,6 +58,9 @@ impl ShortcutAction {
             ShortcutAction::ZoomReset => "缩放恢复 100%",
             ShortcutAction::Undo => "撤销",
             ShortcutAction::Redo => "重做",
+            ShortcutAction::Cut => "剪切",
+            ShortcutAction::Copy => "复制",
+            ShortcutAction::Paste => "粘贴",
             ShortcutAction::SelectAll => "全选",
         }
     }
@@ -69,6 +78,9 @@ impl ShortcutAction {
             ShortcutAction::ZoomReset => "desknote.shortcut.zoomReset",
             ShortcutAction::Undo => "desknote.shortcut.undo",
             ShortcutAction::Redo => "desknote.shortcut.redo",
+            ShortcutAction::Cut => "desknote.shortcut.cut",
+            ShortcutAction::Copy => "desknote.shortcut.copy",
+            ShortcutAction::Paste => "desknote.shortcut.paste",
             ShortcutAction::SelectAll => "desknote.shortcut.selectAll",
         }
     }
@@ -86,6 +98,9 @@ impl ShortcutAction {
             ShortcutAction::ZoomReset => "Ctrl+0",
             ShortcutAction::Undo => "Ctrl+Z",
             ShortcutAction::Redo => "Ctrl+Shift+Z",
+            ShortcutAction::Cut => "Ctrl+X",
+            ShortcutAction::Copy => "Ctrl+C",
+            ShortcutAction::Paste => "Ctrl+V",
             ShortcutAction::SelectAll => "Ctrl+A",
         }
     }

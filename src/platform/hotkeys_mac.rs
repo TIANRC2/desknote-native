@@ -65,7 +65,6 @@ pub fn start(ctx: eframe::egui::Context) {
                 }
                 if let Some(wanted) = &desired {
                     let entries = [
-                        (HotkeyCommand::Copy, wanted.copy.as_str(), "复制"),
                         (HotkeyCommand::Paste, wanted.paste.as_str(), "粘贴"),
                         (HotkeyCommand::Open, wanted.open.as_str(), "打开剪贴栏"),
                         (HotkeyCommand::Show, wanted.show.as_str(), "显示便笺"),
@@ -183,11 +182,10 @@ mod tests {
 
     #[test]
     fn parses_default_hotkeys_as_command_on_macos() {
-        let parsed = parse_hotkey("Ctrl+Alt+Shift+C").unwrap();
+        let parsed = parse_hotkey("Ctrl+Alt+Shift+V").unwrap();
         assert!(parsed.mods.contains(Modifiers::META));
         assert!(parsed.mods.contains(Modifiers::ALT));
         assert!(parsed.mods.contains(Modifiers::SHIFT));
-        assert!(parse_hotkey("Ctrl+Alt+Shift+V").is_some());
         assert!(parse_hotkey("Cmd+Shift+F12").is_some());
         assert!(parse_hotkey("A").is_none());
         assert!(parse_hotkey("Ctrl+").is_none());

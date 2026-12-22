@@ -354,7 +354,6 @@ pub(crate) fn platform_read_files() -> Vec<PathBuf> {
     imp::read_files()
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn platform_read_text() -> Option<String> {
     imp::read_text()
 }

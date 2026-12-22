@@ -302,7 +302,7 @@ fn rebuild(state: &mut State, mtm: MainThreadMarker) {
         glass_view.addSubview(ns_view(&heading));
         state.empty_labels.push(heading);
 
-        let hint = label("在便笺中选中文字、图片或文件，\n按复制热键加入剪贴板历史。", 12.0, mtm);
+        let hint = label("在便笺中选中文字、图片或文件，\n按 ⌘C 加入剪贴板历史。", 12.0, mtm);
         hint.setAlignment(NSTextAlignment::Center);
         hint.setTextColor(Some(&NSColor::tertiaryLabelColor()));
         if let Some(cell) = hint.cell() {

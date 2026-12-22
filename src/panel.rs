@@ -215,7 +215,7 @@ fn draw(ui: &mut Ui) -> Option<PanelAction> {
                     ui::ink3(),
                 );
                 y += line_h + 2.0;
-                let copy = crate::hotkeys::display(&crate::hotkeys::copy_hotkey());
+                let copy = crate::hotkeys::ctrl_label("C");
                 let parts: Vec<&str> = copy.split('+').collect();
                 let widths: Vec<f32> = parts.iter().map(|p| ui::keycap_width(ui, p)).collect();
                 let caps_w: f32 =

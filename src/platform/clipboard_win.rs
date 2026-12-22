@@ -59,6 +59,28 @@ pub fn write_formats(
     }
 }
 
+pub fn read_text() -> Option<String> {
+    unsafe {
+        open_clipboard().ok()?;
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let handle = HGLOBAL(handle.0);
+            let size = GlobalSize(handle);
+            let pointer = GlobalLock(handle);
+            if pointer.is_null() || size < 2 {
+                return None;
+            }
+            let wide = std::slice::from_raw_parts(pointer.cast::<u16>(), size / 2);
+            let len = wide.iter().position(|&unit| unit == 0).unwrap_or(wide.len());
+            let text = String::from_utf16_lossy(&wide[..len]);
+            let _ = GlobalUnlock(handle);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 pub fn read_html() -> Option<String> {
     let format = register_format("HTML Format").ok()?;
     unsafe {

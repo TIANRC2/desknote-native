@@ -2509,6 +2509,20 @@ impl DesknoteApp {
                 memory.request_focus(Id::unique(("note-editor", self.instance_id)))
             });
         }
+        let selection = self.editor.selection().cloned();
+        // 空行没有字形，选区宽度为 0；补一小段选中底色，让换行被选中时可见。
+        if blank
+            && self.editor.has_focus(ui.ctx())
+            && selection
+                .as_ref()
+                .is_some_and(|sel| position_selected(sel, index, 0))
+        {
+            ui.painter().rect_filled(
+                Rect::from_min_size(origin, egui::vec2(line_height * 0.5, line_height)),
+                CornerRadius::ZERO,
+                ui.visuals().selection.bg_fill,
+            );
+        }
         self.editor.paragraph(ui, &response, &index, laid);
         if let Some((start_rect, end_rect, restore)) = preedit_geom {
             let painter = ui.painter().clone();
@@ -2546,7 +2560,6 @@ impl DesknoteApp {
                 }
             }
         }
-        let selection = self.editor.selection().cloned();
         for (atom_rect, media, offset) in atom_rects {
             let selected = selected_media.contains(&(index, offset))
                 || selection
@@ -3005,7 +3018,6 @@ impl DesknoteApp {
             return;
         }
         let globals = [
-            self.settings_hotkeys.copy.clone(),
             self.settings_hotkeys.paste.clone(),
             self.settings_hotkeys.open.clone(),
             self.settings_hotkeys.show.clone(),
@@ -3034,15 +3046,13 @@ impl DesknoteApp {
         match target {
             HotkeyTarget::Global(index) => {
                 let key = match index {
-                    0 => "desknote.hotkey.copy",
-                    1 => "desknote.hotkey.paste",
-                    2 => "desknote.hotkey.open",
+                    0 => "desknote.hotkey.paste",
+                    1 => "desknote.hotkey.open",
                     _ => "desknote.hotkey.show",
                 };
                 match index {
-                    0 => self.settings_hotkeys.copy = combo.clone(),
-                    1 => self.settings_hotkeys.paste = combo.clone(),
-                    2 => self.settings_hotkeys.open = combo.clone(),
+                    0 => self.settings_hotkeys.paste = combo.clone(),
+                    1 => self.settings_hotkeys.open = combo.clone(),
                     _ => self.settings_hotkeys.show = combo.clone(),
                 }
                 match settings::set(key, Some(&combo)) {
@@ -3731,9 +3741,8 @@ impl DesknoteApp {
         let mut start_recording: Option<HotkeyTarget> = None;
         let mut clicked_row = false;
         let recording = self.recording_hotkey;
-        let global_labels = ["复制到剪贴板", "粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
+        let global_labels = ["粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
         let global_values = [
-            self.settings_hotkeys.copy.clone(),
             self.settings_hotkeys.paste.clone(),
             self.settings_hotkeys.open.clone(),
             self.settings_hotkeys.show.clone(),
@@ -4539,11 +4548,6 @@ impl DesknoteApp {
         } else if self.ime.is_some() {
             self.commit_ime_on_click();
         }
-        if focused && crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
-            if self.copy_selection_now(ui, true) {
-                crate::hud::status("已复制，去目标窗口按粘贴键");
-            }
-        }
         if focused {
             if let Some(entry) = crate::history::take_self_paste() {
                 self.paste_history_entry(&entry);
@@ -4600,7 +4604,9 @@ impl DesknoteApp {
             for (action, modifiers, key) in &shortcut_specs {
                 use crate::shortcuts::ShortcutAction as SA;
                 let applicable = match action {
-                    SA::Undo | SA::Redo | SA::SelectAll => editor_focused,
+                    SA::Undo | SA::Redo | SA::Cut | SA::Copy | SA::Paste | SA::SelectAll => {
+                        editor_focused
+                    }
                     _ => true,
                 };
                 if !applicable || !input.consume_key(*modifiers, *key) {
@@ -4623,6 +4629,27 @@ impl DesknoteApp {
                     SA::ZoomReset => actions.push(Action::ZoomReset),
                     SA::Undo => actions.push(Action::Undo),
                     SA::Redo => actions.push(Action::Redo),
+                    SA::Cut => {
+                        input.events.retain(|event| !matches!(event, Event::Cut));
+                        actions.push(Action::Cut);
+                    }
+                    SA::Copy => {
+                        // 走统一的选区复制；去掉 egui 自带的 Copy 事件，避免编辑器再复制一遍
+                        input.events.retain(|event| !matches!(event, Event::Copy));
+                        actions.push(Action::Copy);
+                    }
+                    SA::Paste => {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, Event::Paste(_) | Event::PasteImage(_)));
+                        if let Some(text) = crate::clipboard::platform_read_text() {
+                            let contents = text.replace("\r\n", "\n");
+                            if !contents.is_empty() {
+                                input.events.push(Event::Paste(contents));
+                            }
+                        }
+                        // shortcut: 改键后的粘贴只投递文本，纯图片剪贴板仍依赖默认 Ctrl+V
+                    }
                     SA::SelectAll => actions.push(Action::SelectAll),
                 }
             }
@@ -5548,7 +5575,6 @@ impl NativeApp {
             match command {
                 crate::hotkeys::HotkeyCommand::Show => self.show_latest(ctx),
                 crate::hotkeys::HotkeyCommand::Open => self.toggle_panel(ctx),
-                crate::hotkeys::HotkeyCommand::Copy => ctx.request_repaint(),
                 crate::hotkeys::HotkeyCommand::Paste => {
                     if crate::hotkeys::foreground_pid() == std::process::id() {
                         if let Some(entry) = crate::history::latest() {
@@ -5878,10 +5904,6 @@ impl eframe::App for NativeApp {
                     crate::native::end();
                 },
             );
-        }
-        // 没有便笺窗口拿到焦点时，全局复制请求作废，避免以后切回窗口时误复制
-        if crate::hotkeys::copy_requested() && crate::hotkeys::take_copy() {
-            crate::hud::status("在便笺里选中内容，再按复制键");
         }
         if crate::hud::is_visible() {
             crate::hud::deferred(&ctx);

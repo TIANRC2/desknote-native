@@ -17,7 +17,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 
-const COPY_ID: i32 = 0x0D5C;
 const PASTE_ID: i32 = 0x0D5D;
 const OPEN_ID: i32 = 0x0D5E;
 const SHOW_ID: i32 = 0x0D5F;
@@ -37,14 +36,12 @@ pub fn start(ctx: eframe::egui::Context) {
                 DESIRED.lock().unwrap().clone()
             };
             if registered != desired {
-                let _ = UnregisterHotKey(None, COPY_ID);
                 let _ = UnregisterHotKey(None, PASTE_ID);
                 let _ = UnregisterHotKey(None, OPEN_ID);
                 let _ = UnregisterHotKey(None, SHOW_ID);
                 registered = None;
                 if let Some(wanted) = &desired {
                     let entries = [
-                        (COPY_ID, wanted.copy.as_str(), "复制"),
                         (PASTE_ID, wanted.paste.as_str(), "粘贴"),
                         (OPEN_ID, wanted.open.as_str(), "打开剪贴栏"),
                         (SHOW_ID, wanted.show.as_str(), "显示便笺"),
@@ -73,7 +70,6 @@ pub fn start(ctx: eframe::egui::Context) {
                     continue;
                 }
                 let command = match msg.wParam.0 as i32 {
-                    COPY_ID => Some(HotkeyCommand::Copy),
                     PASTE_ID => Some(HotkeyCommand::Paste),
                     OPEN_ID => Some(HotkeyCommand::Open),
                     SHOW_ID => Some(HotkeyCommand::Show),
@@ -233,7 +229,6 @@ mod tests {
 
     #[test]
     fn parses_default_hotkeys() {
-        assert!(parse_hotkey(DEFAULT_COPY).is_some());
         assert!(parse_hotkey(DEFAULT_PASTE).is_some());
         assert!(parse_hotkey(DEFAULT_SHOW).is_some());
         assert!(parse_hotkey("Ctrl+Shift+F12").is_some());
