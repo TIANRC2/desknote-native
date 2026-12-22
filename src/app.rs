@@ -1391,7 +1391,7 @@ impl DesknoteApp {
         self.textures.clear();
         self.doc = NoteDoc::empty();
         self.path = None;
-        self.title = UNTITLED.to_string();
+        self.title = next_untitled(&taken_untitled_names(&[]));
         self.saved_html = self.doc.to_html();
         self.dirty = false;
         self.message = None;
