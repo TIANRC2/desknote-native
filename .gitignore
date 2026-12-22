@@ -1,4 +1,5 @@
 /target
+/.claude/
 /files/
 .DS_Store
 *.p12
