@@ -27,6 +27,7 @@ const COL_GAP: f32 = 32.0;
 const ROW_GAP: f32 = 26.0;
 
 pub enum OverviewAction {
+    NewNote,
     OpenNote(PathBuf),
     DeleteNotes(Vec<PathBuf>),
 }
@@ -823,7 +824,7 @@ impl Overview {
                     );
                 }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
-                    self.show_topbar(ui, screen, now, &mut refresh);
+                    self.show_topbar(ui, screen, now, &mut refresh, &mut actions);
                 });
             });
 
@@ -1002,14 +1003,36 @@ impl Overview {
         screen: Rect,
         now: f64,
         refresh: &mut bool,
+        actions: &mut Vec<OverviewAction>,
     ) {
         let painter = ui.painter().clone();
         let top = screen.min.y + 14.0;
         let h = 36.0;
+        let interactive = self.popup.is_none();
+        let new_rect = Rect::from_min_size(pos2(screen.min.x + 16.0, top), vec2(h, h));
+        if ui::circle_button(
+            ui,
+            Id::unique("overview-new"),
+            new_rect,
+            Icon::NewWindow,
+            ui::CircleStyle::Glass,
+            interactive,
+        )
+        .clicked()
+        {
+            actions.push(OverviewAction::NewNote);
+        }
         if self.dir.is_some() {
-            let search_w = 286.0_f32.min(screen.width() - 32.0);
-            let search_rect =
-                Rect::from_min_size(pos2(screen.min.x + 16.0, top), vec2(search_w, h));
+            let title_w = ui::text_width(
+                ui,
+                "全部便笺",
+                FontId::new(16.0, FontFamily::Name("bold".into())),
+            );
+            let search_x = new_rect.max.x + 8.0;
+            let search_w = 286.0_f32.min(
+                (screen.center().x - title_w / 2.0 - 12.0 - search_x).max(80.0),
+            );
+            let search_rect = Rect::from_min_size(pos2(search_x, top), vec2(search_w, h));
             ui::search_field(
                 ui,
                 Id::unique("overview-search"),
@@ -1031,7 +1054,6 @@ impl Overview {
         let mut right = screen.max.x - 16.0;
         let more_rect =
             Rect::from_min_size(pos2(right - 36.0, top), vec2(36.0, 36.0));
-        let interactive = self.popup.is_none();
         if ui::circle_button(
             ui,
             Id::unique("overview-more"),

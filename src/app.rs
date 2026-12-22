@@ -930,6 +930,16 @@ impl DesknoteApp {
             && crate::tray::is_ready()
     }
 
+    fn is_blank_clean(&self) -> bool {
+        self.path.is_none()
+            && !self.dirty
+            && !self.changed
+            && !self.has_pending()
+            && !self.collapsed
+            && self.doc.to_html() == self.saved_html
+            && is_default_untitled(&self.title)
+    }
+
     fn recompute_dirty(&mut self) {
         self.blur_stale = true;
         self.blur_changed_at = Some(self.ctx.input(|input| input.time));
@@ -5389,8 +5399,12 @@ impl NativeApp {
                     self.pending_tray_spawn = true;
                 }
                 crate::tray::TrayCommand::Overview => {
-                    self.show_root(ctx);
-                    self.windows[0].2.request_overview();
+                    if let Some((id, _, _)) = &self.overview {
+                        self.show_viewport(ctx, *id);
+                    } else {
+                        self.show_root(ctx);
+                        self.windows[0].2.request_overview();
+                    }
                 }
                 crate::tray::TrayCommand::Quit => {
                     self.start_quit(ctx);
@@ -5666,6 +5680,10 @@ impl NativeApp {
         let Some((id, builder, mut overview)) = self.overview.take() else {
             return;
         };
+        if id == egui::ViewportId::ROOT {
+            self.overview = Some((id, builder, overview));
+            return;
+        }
         let mut closed = false;
         let actions = ctx.show_viewport_immediate(id, builder.clone(), |ui, _| {
             crate::native::begin(ui.ctx(), None);
@@ -5676,7 +5694,39 @@ impl NativeApp {
             crate::native::end();
             actions
         });
-        if !closed {
+        self.finish_overview_frame(ctx, id, builder, overview, actions, closed);
+    }
+
+    fn show_overview_root(&mut self, ui: &mut Ui) {
+        let Some((id, builder, mut overview)) = self.overview.take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.windows[0].2.hide_on_close()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        let actions = overview.ui(ui);
+        let closed = overview.should_close();
+        self.finish_overview_frame(&ctx, id, builder, overview, actions, closed);
+    }
+
+    fn finish_overview_frame(
+        &mut self,
+        ctx: &egui::Context,
+        id: egui::ViewportId,
+        builder: egui::ViewportBuilder,
+        overview: Overview,
+        actions: Vec<OverviewAction>,
+        closed: bool,
+    ) {
+        if closed {
+            if id == egui::ViewportId::ROOT {
+                ctx.send_viewport_cmd_to(id, ViewportCommand::Title("Desknote Native".into()));
+                self.windows[0].2.finish_close(ctx);
+            }
+        } else {
             self.overview = Some((id, builder, overview));
         }
         if self.focus_overview {
@@ -5685,10 +5735,58 @@ impl NativeApp {
         }
         for action in actions {
             match action {
+                OverviewAction::NewNote => self.spawn_window(ctx, None),
                 OverviewAction::OpenNote(path) => self.open_note_window(ctx, path),
                 OverviewAction::DeleteNotes(paths) => self.handle_deleted_notes(&paths),
             }
         }
+    }
+
+    fn handle_overview_request(&mut self, ctx: &egui::Context, source: Option<u64>) -> bool {
+        if let Some((id, _, _)) = &self.overview {
+            self.show_viewport(ctx, *id);
+            return false;
+        }
+        if let Some(index) = source.and_then(|id| {
+            self.windows
+                .iter()
+                .position(|(_, _, window)| window.instance_id() == id)
+        }) {
+            if self.windows[index].2.is_blank_clean() {
+                if index == 0 {
+                    ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        ViewportCommand::Title("全部便笺".into()),
+                    );
+                    self.overview = Some((
+                        egui::ViewportId::ROOT,
+                        egui::ViewportBuilder::default(),
+                        Overview::new(),
+                    ));
+                    self.focus_overview = false;
+                    ctx.request_repaint();
+                    return false;
+                }
+                let (id, builder, window) = self.windows.remove(index);
+                let root_id = self.windows[0].2.instance_id();
+                if crate::autoadd::target() == window.instance_id() {
+                    crate::autoadd::set_target(root_id);
+                }
+                ctx.send_viewport_cmd_to(id, ViewportCommand::Title("全部便笺".into()));
+                self.overview = Some((id, builder.with_title("全部便笺"), Overview::new()));
+                self.focus_overview = true;
+                ctx.request_repaint();
+                return true;
+            }
+        }
+        let id = egui::ViewportId::from_hash_of("overview-window");
+        let builder = egui::ViewportBuilder::default()
+            .with_inner_size([1040.0, 720.0])
+            .with_min_inner_size([640.0, 480.0])
+            .with_title("全部便笺");
+        self.overview = Some((id, builder, Overview::new()));
+        self.focus_overview = true;
+        false
     }
 
     fn handle_deleted_notes(&mut self, paths: &[PathBuf]) {
@@ -5808,20 +5906,28 @@ impl eframe::App for NativeApp {
         self.pending_tray_spawn = false;
         let mut remove = Vec::new();
         let mut install_request = false;
-        let mut overview_request = false;
+        let mut overview_request: Option<u64> = None;
 
-        self.windows[0].2.ui_window(ui);
-        if self.windows[0].2.window_focused {
-            self.last_active = Some(self.windows[0].2.instance_id());
-        }
-        if self.windows[0].2.take_new_window_request() {
-            spawn += 1;
-        }
-        if self.windows[0].2.take_install_request() {
-            install_request = true;
-        }
-        if self.windows[0].2.take_open_overview_request() {
-            overview_request = true;
+        let root_overview = self
+            .overview
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == egui::ViewportId::ROOT);
+        if root_overview {
+            self.show_overview_root(ui);
+        } else {
+            self.windows[0].2.ui_window(ui);
+            if self.windows[0].2.window_focused {
+                self.last_active = Some(self.windows[0].2.instance_id());
+            }
+            if self.windows[0].2.take_new_window_request() {
+                spawn += 1;
+            }
+            if self.windows[0].2.take_install_request() {
+                install_request = true;
+            }
+            if self.windows[0].2.take_open_overview_request() {
+                overview_request = Some(self.windows[0].2.instance_id());
+            }
         }
 
         for index in 1..self.windows.len() {
@@ -5855,25 +5961,10 @@ impl eframe::App for NativeApp {
                 install_request = true;
             }
             if window.take_open_overview_request() {
-                overview_request = true;
+                overview_request.get_or_insert(instance_id);
             }
             if closed {
                 remove.push(index);
-            }
-        }
-        if overview_request {
-            if let Some((id, _, _)) = &self.overview {
-                ctx.send_viewport_cmd_to(*id, ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd_to(*id, ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd_to(*id, ViewportCommand::Focus);
-            } else {
-                let id = egui::ViewportId::from_hash_of("overview-window");
-                let builder = egui::ViewportBuilder::default()
-                    .with_inner_size([1040.0, 720.0])
-                    .with_min_inner_size([640.0, 480.0])
-                    .with_title("全部便笺");
-                self.overview = Some((id, builder, Overview::new()));
-                self.focus_overview = true;
             }
         }
         self.process_quit_outcome(&ctx);
@@ -5887,10 +5978,14 @@ impl eframe::App for NativeApp {
                 crate::autoadd::set_target(root_id);
             }
         }
+        let defer_overview = overview_request
+            .is_some_and(|source| self.handle_overview_request(&ctx, Some(source)));
         for _ in 0..spawn {
             self.spawn_window(&ctx, None);
         }
-        self.show_overview(&ctx);
+        if !defer_overview {
+            self.show_overview(&ctx);
+        }
         // 剪贴栏只在显示时创建窗口，隐藏时让 egui 关闭它，省掉常驻的隐藏窗口。
         // macOS 的剪贴栏是自己创建的 AppKit NSPanel，不需要 egui 视口。
         if self.panel.shown && !crate::panel::NATIVE_WINDOW {
@@ -6975,6 +7070,14 @@ fn taken_untitled_names(open_titles: &[String]) -> Vec<String> {
     taken
 }
 
+fn is_default_untitled(title: &str) -> bool {
+    title == UNTITLED
+        || title
+            .strip_prefix(&format!("{UNTITLED} ("))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn next_untitled(taken: &[String]) -> String {
     let mut title = UNTITLED.to_string();
     let mut n = 2;
@@ -7101,6 +7204,26 @@ mod tests {
             next_untitled(&["无标题便笺".to_string(), "无标题便笺 (2)".to_string()]),
             "无标题便笺 (3)"
         );
+    }
+
+    #[test]
+    fn blank_clean_only_for_untouched_untitled_notes() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        assert!(app.is_blank_clean());
+        app.title = next_untitled(&[UNTITLED.to_string()]);
+        assert!(app.is_blank_clean());
+        app.title = "我的便笺".to_string();
+        assert!(!app.is_blank_clean());
+        app.title = UNTITLED.to_string();
+        app.dirty = true;
+        assert!(!app.is_blank_clean());
+        app.dirty = false;
+        app.doc = NoteDoc::from_html("<p>内容</p>");
+        assert!(!app.is_blank_clean());
+        app.doc = NoteDoc::empty();
+        app.path = Some(PathBuf::from("note.html"));
+        assert!(!app.is_blank_clean());
     }
 
     #[test]
