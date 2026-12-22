@@ -1,5 +1,5 @@
 ﻿!ifndef VERSION
-!define VERSION "0.6.8"
+!define VERSION "0.6.9"
 !endif
 
 !define APP_NAME "Desknote Native"
