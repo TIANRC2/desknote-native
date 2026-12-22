@@ -697,8 +697,9 @@ impl Overview {
                                 }
 
                                 if self.selecting {
+                                    // 覆盖整个视口：卡片下方的空白行也能起拖框选
                                     let overlay = ui.interact(
-                                        grid_rect,
+                                        ui.clip_rect(),
                                         ui.scope_id().with("overview-select-overlay"),
                                         Sense::click_and_drag(),
                                     );
@@ -1310,5 +1311,64 @@ mod tests {
         let now = SystemTime::now();
         let text = format_when(now);
         assert!(text.starts_with("今天 ") || text.starts_with("昨天 "));
+    }
+
+    #[test]
+    fn marquee_can_start_below_card_grid() {
+        let ctx = egui::Context::default();
+        let mut overview = Overview::new();
+        overview.loaded = true;
+        overview.dir = Some(std::env::temp_dir());
+        let path = std::env::temp_dir().join("便笺.html");
+        overview.entries = vec![NoteEntry {
+            path: path.clone(),
+            title: "便笺".into(),
+            modified: SystemTime::now(),
+            preview: "正文".into(),
+            first_image: None,
+        }];
+        overview.selecting = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                overview.ui(ui);
+            });
+            out.textures_delta.clear();
+        };
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        run(&mut overview, vec![]);
+        run(&mut overview, vec![]);
+        let card = overview.card_rects[0].1;
+        let start = pos2(card.center().x, card.max.y + 120.0);
+        let end = card.center();
+        run(&mut overview, vec![egui::Event::PointerMoved(start)]);
+        run(
+            &mut overview,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        run(
+            &mut overview,
+            vec![egui::Event::PointerMoved(pos2(
+                (start.x + end.x) / 2.0,
+                (start.y + end.y) / 2.0,
+            ))],
+        );
+        run(&mut overview, vec![egui::Event::PointerMoved(end)]);
+        assert!(overview.marquee.is_some());
+        run(
+            &mut overview,
+            vec![egui::Event::PointerMoved(end), button(end, false)],
+        );
+        assert!(overview.selected.contains(&path));
     }
 }
