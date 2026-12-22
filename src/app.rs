@@ -5379,85 +5379,87 @@ impl NativeApp {
             return;
         }
         self.quit_install = install;
-        let root_id = self.windows[0].2.instance_id();
-        let mut ids: Vec<u64> = self
+        self.quit_active = true;
+        let windows: Vec<(u64, egui::ViewportId)> = self
             .windows
             .iter()
-            .map(|(_, _, window)| window.instance_id())
+            .map(|(id, _, window)| (window.instance_id(), *id))
             .collect();
-        ids.sort_by_key(|id| *id == root_id);
-        for (_, _, window) in &mut self.windows {
-            window.quit_outcome = None;
-        }
-        self.quit_queue = ids;
-        self.quit_active = true;
-        self.advance_quit(ctx);
-    }
-
-    fn advance_quit(&mut self, ctx: &egui::Context) {
-        loop {
-            while let Some(&id) = self.quit_queue.first() {
-                if self
-                    .windows
-                    .iter()
-                    .any(|(_, _, window)| window.instance_id() == id)
-                {
-                    break;
-                }
-                self.quit_queue.remove(0);
-            }
-            let Some(&id) = self.quit_queue.first() else {
-                self.quit_active = false;
-                return;
-            };
-            let Some(index) = self
+        let root_id = self.windows[0].2.instance_id();
+        let order = quit_order(&windows, self.last_active, root_id);
+        let pending = if install {
+            Pending::UpdateInstall
+        } else {
+            Pending::Close
+        };
+        self.quit_queue.clear();
+        for (id, viewport) in order {
+            let Some(window) = self
                 .windows
-                .iter()
-                .position(|(_, _, window)| window.instance_id() == id)
+                .iter_mut()
+                .map(|(_, _, window)| window)
+                .find(|window| window.instance_id() == id)
             else {
-                self.quit_queue.remove(0);
                 continue;
             };
-            let is_root = self.windows[index].2.is_root;
-            if (self.windows[index].2.dirty || self.windows[index].2.has_pending())
-                && !self.windows[index].2.force_close
-            {
-                let viewport = self.windows[index].0;
-                let window = &mut self.windows[index].2;
-                window.quit_requested = true;
-                window.confirm = Some(if self.quit_install {
-                    Pending::UpdateInstall
-                } else {
-                    Pending::Close
-                });
-                window.quit_outcome = None;
+            window.quit_outcome = None;
+            window.quit_requested = true;
+            if (window.dirty || window.has_pending()) && !window.force_close {
+                window.confirm = Some(pending);
+                self.quit_queue.push(id);
+                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd_to(viewport, ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
-                ctx.request_repaint();
-                return;
             }
-            {
-                let window = &mut self.windows[index].2;
-                window.quit_requested = true;
-                window.force_close = true;
-                window.dirty = false;
-                if !is_root {
-                    window.should_close = true;
-                }
-            }
-            self.quit_queue.remove(0);
-            if is_root {
-                if self.quit_install {
-                    self.launch_update_install(ctx);
-                    return;
-                }
-                let viewport = self.windows[index].0;
-                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
-                self.quit_active = false;
-                return;
-            }
-            ctx.request_repaint();
         }
+        let Some(&first) = self.quit_queue.first() else {
+            self.finish_quit(ctx);
+            return;
+        };
+        if let Some((viewport, _, _)) = self
+            .windows
+            .iter()
+            .find(|(_, _, window)| window.instance_id() == first)
+        {
+            self.show_viewport(ctx, *viewport);
+        }
+    }
+
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.quit_active = false;
+        self.quit_queue.clear();
+        if self.quit_install {
+            self.launch_update_install(ctx);
+            return;
+        }
+        let root_viewport = self.windows[0].0;
+        for (_, _, window) in &mut self.windows {
+            window.confirm = None;
+            window.quit_requested = true;
+            window.force_close = true;
+            window.dirty = false;
+            if !window.is_root {
+                window.should_close = true;
+            }
+        }
+        ctx.send_viewport_cmd_to(root_viewport, ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    fn cancel_quit(&mut self, ctx: &egui::Context) {
+        self.quit_active = false;
+        self.quit_install = false;
+        self.quit_queue.clear();
+        for (_, _, window) in &mut self.windows {
+            window.quit_requested = false;
+            window.quit_outcome = None;
+            if window
+                .confirm
+                .is_some_and(|pending| matches!(pending, Pending::Close | Pending::UpdateInstall))
+            {
+                window.confirm = None;
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn launch_update_install(&mut self, ctx: &egui::Context) {
@@ -5485,57 +5487,49 @@ impl NativeApp {
         if !self.quit_active {
             return;
         }
-        let Some(&id) = self.quit_queue.first() else {
-            self.quit_active = false;
-            return;
-        };
-        let Some(index) = self
+        if self
             .windows
             .iter()
-            .position(|(_, _, window)| window.instance_id() == id)
-        else {
+            .any(|(_, _, window)| window.quit_outcome == Some(QuitOutcome::Cancel))
+        {
+            self.cancel_quit(ctx);
             return;
-        };
-        let Some(outcome) = self.windows[index].2.quit_outcome.take() else {
-            return;
-        };
-        match outcome {
-            QuitOutcome::Cancel => {
-                self.quit_active = false;
-                self.quit_install = false;
-                self.quit_queue.clear();
-                for (_, _, window) in &mut self.windows {
-                    window.quit_requested = false;
-                    window.quit_outcome = None;
-                    if window
-                        .confirm
-                        .is_some_and(|pending| matches!(pending, Pending::Close | Pending::UpdateInstall))
-                    {
-                        window.confirm = None;
-                    }
-                }
-                ctx.request_repaint();
-            }
-            QuitOutcome::Done => {
-                let is_root = self.windows[index].2.is_root;
-                let window = &mut self.windows[index].2;
+        }
+        let mut confirmed = Vec::new();
+        for (_, _, window) in &mut self.windows {
+            if window.quit_outcome.take() == Some(QuitOutcome::Done) {
                 window.confirm = None;
                 window.force_close = true;
                 window.dirty = false;
-                self.quit_queue.remove(0);
-                if is_root {
-                    if self.quit_install {
-                        self.launch_update_install(ctx);
-                        return;
-                    }
-                    let viewport = self.windows[index].0;
-                    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
-                    self.quit_active = false;
-                } else {
-                    self.windows[index].2.should_close = true;
-                    ctx.request_repaint();
-                    self.advance_quit(ctx);
+                if !window.is_root {
+                    window.should_close = true;
                 }
+                confirmed.push(window.instance_id());
+            }
+        }
+        let present: Vec<u64> = self
+            .windows
+            .iter()
+            .map(|(_, _, window)| window.instance_id())
+            .collect();
+        let before = self.quit_queue.len();
+        self.quit_queue
+            .retain(|id| present.contains(id) && !confirmed.contains(id));
+        let changed = self.quit_queue.len() != before;
+        if self.quit_queue.is_empty() {
+            if changed {
+                self.finish_quit(ctx);
+            }
+            return;
+        }
+        if changed {
+            let next = self.quit_queue[0];
+            if let Some((viewport, _, _)) = self
+                .windows
+                .iter()
+                .find(|(_, _, window)| window.instance_id() == next)
+            {
+                self.show_viewport(ctx, *viewport);
             }
         }
     }
@@ -5907,6 +5901,25 @@ fn latest_target(windows: &[(egui::ViewportId, u64)], last_active: Option<u64>) 
         .find(|(_, id)| Some(*id) == last_active)
         .or_else(|| windows.last())
         .map_or(egui::ViewportId::ROOT, |(id, _)| *id)
+}
+
+/// 退出确认顺序：当前窗口最先，其余窗口按打开顺序，主窗口最后。
+fn quit_order(
+    windows: &[(u64, egui::ViewportId)],
+    active: Option<u64>,
+    root: u64,
+) -> Vec<(u64, egui::ViewportId)> {
+    let mut order = windows.to_vec();
+    order.sort_by_key(|(id, _)| {
+        if Some(*id) == active {
+            0
+        } else if *id == root {
+            2
+        } else {
+            1
+        }
+    });
+    order
 }
 
 pub fn window_icon() -> Option<egui::IconData> {
@@ -6988,6 +7001,20 @@ mod tests {
         assert_eq!(latest_target(&ids, Some(9)), other);
         assert_eq!(latest_target(&ids, None), other);
         assert_eq!(latest_target(&[], Some(1)), egui::ViewportId::ROOT);
+    }
+
+    #[test]
+    fn quit_order_starts_from_active_window_and_ends_with_root() {
+        let other = egui::ViewportId::from_hash_of("note-window");
+        let windows = [
+            (1, egui::ViewportId::ROOT),
+            (2, other),
+            (3, egui::ViewportId::from_hash_of("note-window-2")),
+        ];
+        let ids = |order: Vec<(u64, egui::ViewportId)>| order.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(quit_order(&windows, Some(3), 1)), vec![3, 2, 1]);
+        assert_eq!(ids(quit_order(&windows, Some(1), 1)), vec![1, 2, 3]);
+        assert_eq!(ids(quit_order(&windows, None, 1)), vec![2, 3, 1]);
     }
 
     #[test]
