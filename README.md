@@ -8,7 +8,7 @@
 
 Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui 直接绘制，不再依赖 WebView2，整个应用是单进程；沿用原版保存的 HTML 便笺、附件缓存与 `settings.json`，已有便笺可以直接打开。
 
-[![版本](https://img.shields.io/badge/version-0.6.9-blue.svg)](Cargo.toml)
+[![版本](https://img.shields.io/badge/version-0.6.10-blue.svg)](Cargo.toml)
 [![平台](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#运行要求)
 [![技术栈](https://img.shields.io/badge/stack-Rust%20%7C%20egui-888.svg)](#开发与构建)
 
@@ -23,7 +23,7 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_Native_0.6.9_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote Native`）或 `Desknote_Native_0.6.9_x64-portable.zip` 便携版。
+1. 从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_Native_0.6.10_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote Native`）或 `Desknote_Native_0.6.10_x64-portable.zip` 便携版。
 2. 打开 Desknote Native，在设置里按需开启「截图自动添加」「文字自动添加」「文件自动添加」。
 3. 在别的应用里截图或复制内容，会自动进入最近打开的便笺；也可以在编辑区直接输入，或拖入图片、日志、PDF、表格等文件。
 4. 在便笺里复核、整理；框选要发送的内容按 `Ctrl+C`，一次复制文字、图片和附件，再用全局粘贴热键投给当前窗口，或打开剪贴栏选择最近 5 条。
@@ -112,8 +112,8 @@ makensis installer.nsi
 
 产物在 `target\release\bundle\`：
 
-- `Desknote_Native_0.6.9_x64-setup.exe`：NSIS 安装包，安装到 `%LOCALAPPDATA%\Programs\Desknote Native`，可选开始菜单/桌面快捷方式并带卸载项。
-- `Desknote_Native_0.6.9_x64-portable.zip`：便携版（`DesknoteNative.exe` + `README.md`）。
+- `Desknote_Native_0.6.10_x64-setup.exe`：NSIS 安装包，安装到 `%LOCALAPPDATA%\Programs\Desknote Native`，可选开始菜单/桌面快捷方式并带卸载项。
+- `Desknote_Native_0.6.10_x64-portable.zip`：便携版（`DesknoteNative.exe` + `README.md`）。
 
 macOS 构建（需要 macOS 26 SDK，无需 Xcode，Command Line Tools 即可）：
 
@@ -125,7 +125,7 @@ bash scripts/bundle_mac.sh
 产物在 `target/release/bundle/`：
 
 - `Desknote Native.app`：未公证。配置了固定的自签名证书（见下文）时用该证书签名；未配置时退回 ad-hoc，本机自用可直接运行。
-- `Desknote_Native_0.6.9_macOS.zip`：压缩的 .app，也是 macOS 应用内更新的下载包。
+- `Desknote_Native_0.6.10_macOS.zip`：压缩的 .app，也是 macOS 应用内更新的下载包。
 - 命令行打开便笺可用 `open -n -a "Desknote Native.app" --args path/to/note.html`。
 - 固定证书签名时，首次安装后授权一次辅助功能/输入监控，后续自动更新会保留授权；ad-hoc 签名则每次重新编译或自动更新后都要重新授予。分发给他人仍需 Developer ID 签名并公证。
 
@@ -158,8 +158,8 @@ openssl pkcs12 -export -inkey desknote.key -in desknote.crt \
 推送 `v*` 标签时，[.github/workflows/release.yml](.github/workflows/release.yml) 会运行测试、构建并签名 Windows 安装包与 macOS zip，汇总生成含全部平台的 `latest.json`，连同安装包、便携版与 macOS zip 一起发布到 GitHub Release。发布新版本：修改 `Cargo.toml` 的 `version`，然后
 
 ```bash
-git tag v0.6.9
-git push origin v0.6.9
+git tag v0.6.10
+git push origin v0.6.10
 ```
 
 ## 项目结构
