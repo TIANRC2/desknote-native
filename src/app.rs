@@ -2395,9 +2395,18 @@ impl DesknoteApp {
         };
         let height = galley.size().y.max(line_height);
         // 左右留白也包进段落控件：拖到正文外侧时指针仍算在段落上，选区能到段首/段尾
+        // 空段落（回车产生的空行）不接管拖拽，让空白处框选从这里起拖
+        let blank = cells
+            .iter()
+            .all(|cell| matches!(cell, Cell::Text('\n', ..)));
+        let sense = if blank {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width + 2.0 * pad, height),
-            Sense::click_and_drag(),
+            sense,
         );
         let origin = rect.min + egui::vec2(pad, 0.0);
         let last_paragraph = index + 1 >= self.doc.paragraph_count();
@@ -6991,6 +7000,51 @@ fn ensure_html_extension(mut path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_paragraph_drag_starts_marquee_instead_of_selecting_following_text() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html("<p>abc</p><p></p><p>def</p>");
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |app: &mut DesknoteApp, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_window(ui));
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let empty = app.layout[1].origin + egui::vec2(100.0, 10.0);
+        let below = app.layout[2].origin + egui::vec2(110.0, 100.0);
+        let mods = Modifiers::default();
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: mods,
+        };
+        // 点击空行仍把光标放到空行
+        run(&mut app, vec![Event::PointerMoved(empty)]);
+        run(&mut app, vec![Event::PointerMoved(empty), button(empty, true)]);
+        run(&mut app, vec![Event::PointerMoved(empty), button(empty, false)]);
+        let selection = app.editor.selection().unwrap();
+        assert_eq!((selection.anchor.paragraph, selection.anchor.offset), (1, 0));
+        assert_eq!((selection.focus.paragraph, selection.focus.offset), (1, 0));
+        // 从空行拖到文末空白处应触发框选，而不是把后续内容整段选中
+        run(&mut app, vec![Event::PointerMoved(empty)]);
+        run(&mut app, vec![Event::PointerMoved(empty), button(empty, true)]);
+        run(&mut app, vec![Event::PointerMoved(empty + (below - empty) * 0.5)]);
+        run(&mut app, vec![Event::PointerMoved(below)]);
+        assert!(app.marquee.is_some());
+        run(&mut app, vec![Event::PointerMoved(below), button(below, false)]);
+        let selection = app.editor.selection().unwrap();
+        assert_eq!((selection.anchor.paragraph, selection.anchor.offset), (1, 0));
+        assert_eq!((selection.focus.paragraph, selection.focus.offset), (1, 0));
+    }
 
     #[test]
     fn latest_target_prefers_last_active_and_falls_back_to_newest() {
