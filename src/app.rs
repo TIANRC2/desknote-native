@@ -5185,6 +5185,7 @@ pub struct NativeApp {
     pending_tray_spawn: bool,
     panel: crate::panel::ClipboardPanel,
     last_foreign: Option<(isize, u32)>,
+    last_active: Option<u64>,
     hide_on_start: bool,
     icon: Option<egui::IconData>,
     quit_active: bool,
@@ -5236,6 +5237,7 @@ impl NativeApp {
             pending_tray_spawn: false,
             panel,
             last_foreign: None,
+            last_active: None,
             hide_on_start: autostart,
             icon,
             quit_active: false,
@@ -5308,9 +5310,22 @@ impl NativeApp {
     }
 
     fn show_root(&self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+        self.show_viewport(ctx, egui::ViewportId::ROOT);
+    }
+
+    fn show_latest(&self, ctx: &egui::Context) {
+        let ids: Vec<_> = self
+            .windows
+            .iter()
+            .map(|(id, _, window)| (*id, window.instance_id()))
+            .collect();
+        self.show_viewport(ctx, latest_target(&ids, self.last_active));
+    }
+
+    fn show_viewport(&self, ctx: &egui::Context, id: egui::ViewportId) {
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
         ctx.request_repaint();
     }
 
@@ -5332,7 +5347,7 @@ impl NativeApp {
     fn process_tray(&mut self, ctx: &egui::Context) {
         for command in crate::tray::take_commands() {
             match command {
-                crate::tray::TrayCommand::Show => self.show_root(ctx),
+                crate::tray::TrayCommand::Show => self.show_latest(ctx),
                 crate::tray::TrayCommand::NewWindow => {
                     self.show_root(ctx);
                     self.pending_tray_spawn = true;
@@ -5528,7 +5543,7 @@ impl NativeApp {
     fn process_hotkeys(&mut self, ctx: &egui::Context) {
         for command in crate::hotkeys::take_commands() {
             match command {
-                crate::hotkeys::HotkeyCommand::Show => self.show_root(ctx),
+                crate::hotkeys::HotkeyCommand::Show => self.show_latest(ctx),
                 crate::hotkeys::HotkeyCommand::Open => self.toggle_panel(ctx),
                 crate::hotkeys::HotkeyCommand::Copy => ctx.request_repaint(),
                 crate::hotkeys::HotkeyCommand::Paste => {
@@ -5713,7 +5728,7 @@ impl eframe::App for NativeApp {
                 }
             }
             if !opened && !has_autostart {
-                self.show_root(ctx);
+                self.show_latest(ctx);
             }
         }
         for event in crate::deletepaste::take_events() {
@@ -5767,6 +5782,9 @@ impl eframe::App for NativeApp {
         let mut overview_request = false;
 
         self.windows[0].2.ui_window(ui);
+        if self.windows[0].2.window_focused {
+            self.last_active = Some(self.windows[0].2.instance_id());
+        }
         if self.windows[0].2.take_new_window_request() {
             spawn += 1;
         }
@@ -5780,13 +5798,16 @@ impl eframe::App for NativeApp {
         for index in 1..self.windows.len() {
             let id = self.windows[index].0;
             let builder = self.windows[index].1.clone();
+            let instance_id = self.windows[index].2.instance_id();
             let mut closed = false;
+            let mut focused = false;
             let focus = self.windows[index].2.focus_pending;
             let window = &mut self.windows[index].2;
             window.focus_pending = false;
             ctx.show_viewport_immediate(id, builder, |ui, _| {
                 crate::native::begin(ui.ctx(), None);
                 window.ui_window(ui);
+                focused = window.window_focused;
                 if focus {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -5795,6 +5816,9 @@ impl eframe::App for NativeApp {
                 }
                 crate::native::end();
             });
+            if focused {
+                self.last_active = Some(instance_id);
+            }
             if window.take_new_window_request() {
                 spawn += 1;
             }
@@ -5875,6 +5899,14 @@ impl eframe::App for NativeApp {
             eprintln!("附件清理失败: {error}");
         }
     }
+}
+
+fn latest_target(windows: &[(egui::ViewportId, u64)], last_active: Option<u64>) -> egui::ViewportId {
+    windows
+        .iter()
+        .find(|(_, id)| Some(*id) == last_active)
+        .or_else(|| windows.last())
+        .map_or(egui::ViewportId::ROOT, |(id, _)| *id)
 }
 
 pub fn window_icon() -> Option<egui::IconData> {
@@ -6946,6 +6978,17 @@ fn ensure_html_extension(mut path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_target_prefers_last_active_and_falls_back_to_newest() {
+        let other = egui::ViewportId::from_hash_of("note-window");
+        let ids = [(egui::ViewportId::ROOT, 1), (other, 2)];
+        assert_eq!(latest_target(&ids, Some(2)), other);
+        assert_eq!(latest_target(&ids, Some(1)), egui::ViewportId::ROOT);
+        assert_eq!(latest_target(&ids, Some(9)), other);
+        assert_eq!(latest_target(&ids, None), other);
+        assert_eq!(latest_target(&[], Some(1)), egui::ViewportId::ROOT);
+    }
 
     #[test]
     fn next_untitled_numbers_duplicates_like_windows() {
