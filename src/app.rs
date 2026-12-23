@@ -3946,6 +3946,7 @@ impl DesknoteApp {
     }
 
     fn finish_close(&mut self, ctx: &egui::Context) {
+        crate::prompt::clear(self.instance_id);
         self.dirty = false;
         self.pending.clear();
         self.pending_failed = false;
@@ -3991,6 +3992,7 @@ impl DesknoteApp {
 
     fn show_confirm(&mut self, ui: &Ui) {
         let Some(pending) = self.confirm else {
+            crate::prompt::clear(self.instance_id);
             return;
         };
         let ctx = ui.ctx().clone();
@@ -4072,15 +4074,29 @@ impl DesknoteApp {
                     ),
                     (save_label, PillStyle::Filled, !closing),
                 ];
-                let choice = ui::confirm_modal_enabled(
-                    &ctx,
-                    Id::unique(("unsaved-confirm", self.instance_id)),
-                    title,
-                    body,
-                    &buttons,
-                    false,
-                );
+                // 收起的小窗口放不下弹窗，改为独立视口浮在便笺外
+                let choice = if self.collapsed {
+                    let anchor = ui
+                        .ctx()
+                        .input(|input| input.viewport().outer_rect.or(input.viewport().inner_rect))
+                        .unwrap_or_else(|| ui.ctx().content_rect());
+                    crate::prompt::show(self.instance_id, title, body, &buttons, anchor);
+                    crate::prompt::take_result(self.instance_id)
+                } else {
+                    crate::prompt::clear(self.instance_id);
+                    ui::confirm_modal_enabled(
+                        &ctx,
+                        Id::unique(("unsaved-confirm", self.instance_id)),
+                        title,
+                        body,
+                        &buttons,
+                        false,
+                    )
+                };
                 if let Some(index) = choice {
+                    if index != 2 {
+                        crate::prompt::clear(self.instance_id);
+                    }
                     match index {
                         0 => {
                             self.confirm = None;
@@ -4767,6 +4783,10 @@ impl DesknoteApp {
             }
             collapse_grip_hovered = Some(response.hovered());
         }
+        let collapse_close = self.collapsed.then(|| {
+            // 圆心与点阵中心（y=8..13）同轴，右侧留 8px 与窗口圆角相称
+            pos2(screen.max.x - 14.0, screen.min.y + 10.5)
+        });
         let ink = ui::ink();
         let matches = if self.find_open {
             self.find_matches.clone()
@@ -5016,6 +5036,30 @@ impl DesknoteApp {
             let origin = pos2(screen.min.x + 8.0, screen.min.y + 8.0);
             for (dx, dy) in [(0.0, 0.0), (4.0, 0.0), (8.0, 0.0), (0.0, 5.0), (4.0, 5.0), (8.0, 5.0)] {
                 painter.circle_filled(pos2(origin.x + dx, origin.y + dy), 1.5, color);
+            }
+        }
+        if let Some(center) = collapse_close {
+            let hit = Rect::from_center_size(center, egui::vec2(20.0, 20.0));
+            let response = ui.interact(hit, Id::unique(("collapse-close", self.instance_id)), Sense::click());
+            let hovered = response.hovered();
+            let painter = ui.painter();
+            let fill = if hovered {
+                Color32::from_rgb(255, 86, 90)
+            } else {
+                ui::DANGER
+            };
+            painter.circle_filled(center, 6.0, fill);
+            ui::paint_icon(painter, center, 7.0, ui::Icon::Close, Color32::WHITE, 1.7);
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                if self.dirty || self.has_pending() {
+                    self.viewer = None;
+                    self.confirm = Some(Pending::Close);
+                } else {
+                    self.finish_close(ui.ctx());
+                }
             }
         }
         // 便签名输入框在本帧绘制时才会产生提交/取消标记，需在绘制后处理
@@ -6053,6 +6097,7 @@ impl eframe::App for NativeApp {
         let root_id = self.windows[0].2.instance_id();
         for index in remove.into_iter().rev() {
             let (_, _, window) = self.windows.remove(index);
+            crate::prompt::clear(window.instance_id());
             if crate::autoadd::target() == window.instance_id() {
                 crate::autoadd::set_target(root_id);
             }
@@ -6082,6 +6127,7 @@ impl eframe::App for NativeApp {
         if crate::hud::is_visible() {
             crate::hud::deferred(&ctx);
         }
+        crate::prompt::deferred(&ctx);
         crate::native::end();
     }
 

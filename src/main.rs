@@ -14,6 +14,7 @@ mod history;
 mod hotkeys;
 mod overview;
 mod panel;
+mod prompt;
 mod settings;
 mod shortcuts;
 mod theme;

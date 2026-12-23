@@ -1022,48 +1022,53 @@ pub fn confirm_modal_enabled(
         .backdrop_color(modal_scrim())
         .frame(modal_frame())
         .show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.add_space(20.0);
-                ui.label(egui::RichText::new(title).size(16.0).strong().color(ink()));
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(20.0);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(body).size(14.5).color(ink2())).wrap(),
-                );
-                ui.add_space(20.0);
-            });
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(20.0);
-                    for (index, (label, style, enabled)) in buttons.iter().enumerate().rev() {
-                        let w = (text_width(ui, label, FontId::proportional(14.0)) + 30.0).max(68.0);
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-                        let response = pill_button(
-                            ui,
-                            id.with(("btn", index)),
-                            rect,
-                            label,
-                            *style,
-                            *enabled,
-                        );
-                        if response.clicked() {
-                            clicked = Some(index);
-                        }
-                    }
-                });
-            });
-            ui.add_space(20.0);
+            clicked = confirm_card(ui, id, title, body, buttons);
         });
     if dismissible && response.should_close() {
         return Some(usize::MAX);
     }
+    clicked
+}
+
+/// Confirm dialog body (title, message, footer buttons) without the modal backdrop,
+/// so it can also fill a standalone viewport.
+pub fn confirm_card(
+    ui: &mut Ui,
+    id: Id,
+    title: &str,
+    body: &str,
+    buttons: &[(&str, PillStyle, bool)],
+) -> Option<usize> {
+    let mut clicked: Option<usize> = None;
+    ui.set_width(420.0);
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+        ui.label(egui::RichText::new(title).size(16.0).strong().color(ink()));
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+        ui.add(egui::Label::new(egui::RichText::new(body).size(14.5).color(ink2())).wrap());
+        ui.add_space(20.0);
+    });
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(20.0);
+            for (index, (label, style, enabled)) in buttons.iter().enumerate().rev() {
+                let w = (text_width(ui, label, FontId::proportional(14.0)) + 30.0).max(68.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+                let response =
+                    pill_button(ui, id.with(("btn", index)), rect, label, *style, *enabled);
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        });
+    });
+    ui.add_space(20.0);
     clicked
 }
 
