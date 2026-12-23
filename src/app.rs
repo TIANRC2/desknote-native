@@ -4797,6 +4797,10 @@ impl DesknoteApp {
             .frame(egui::Frame::new().fill(ui::canvas()))
             .show(ui, |ui| {
                 self.layout.clear();
+                // 收起时把正文裁剪在顶部拖动条之下，避免滚动到顶后抢走拖动操作
+                if self.collapsed {
+                    ui.add_space(16.0);
+                }
                 let scroll_out = ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -4804,7 +4808,7 @@ impl DesknoteApp {
                         let background = (!overlay_blocked).then(|| {
                             let mut rect = ui.clip_rect();
                             if self.collapsed {
-                                rect.min.y = rect.min.y.max(screen.min.y + 14.5);
+                                rect.min.y = rect.min.y.max(screen.min.y + 16.0);
                             }
                             ui.interact(
                                 rect,
@@ -4932,7 +4936,7 @@ impl DesknoteApp {
                         } else {
                             48.0
                         };
-                        ui.add_space(if collapsed { 14.5 } else { 68.0 });
+                        ui.add_space(if collapsed { 0.0 } else { 68.0 });
                         let inner_w = (full_w - 2.0 * page_pad).max(if collapsed {
                             80.0
                         } else {
