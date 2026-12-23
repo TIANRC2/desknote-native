@@ -774,7 +774,8 @@ impl Overview {
                                         if let Some(point) =
                                             ui.input(|input| input.pointer.interact_pos())
                                         {
-                                            if grid_rect.contains(point)
+                                            // 覆盖整个视口：空白行同样能右键打开背景菜单
+                                            if clip.contains(point)
                                                 && !old_cards
                                                     .iter()
                                                     .any(|(_, rect)| rect.contains(point))

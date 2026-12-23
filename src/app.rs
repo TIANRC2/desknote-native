@@ -4941,6 +4941,32 @@ impl DesknoteApp {
                                 Sense::click_and_drag(),
                             )
                         });
+                        // 空白区域右键：与段落一致地打开编辑器菜单并保留焦点
+                        let secondary_pressed = ui.input(|input| {
+                            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                        });
+                        let blank_layer = [additive_overlay.as_ref(), background.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .find(|response| {
+                                (secondary_pressed && response.hovered())
+                                    || response.secondary_clicked()
+                            });
+                        if let Some(response) = blank_layer {
+                            ui.memory_mut(|memory| {
+                                memory.request_focus(Id::unique(("note-editor", self.instance_id)))
+                            });
+                            if response.secondary_clicked() && self.popup.is_none() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    self.popup = Some(PopupState {
+                                        pos,
+                                        kind: PopupKind::EditorMenu,
+                                        opened: ui.input(|input| input.time),
+                                    });
+                                }
+                            }
+                        }
+
                         if self.select_all_keep_scroll {
                             self.select_all_keep_scroll = false;
                             // egui_richedit 全选后会把末尾光标滚进视口；用当前视口覆盖该滚动目标，保持原位
