@@ -4779,7 +4779,18 @@ impl DesknoteApp {
                 Sense::click_and_drag(),
             );
             if response.drag_started() {
+                #[cfg(target_os = "windows")]
+                crate::panel::drag_start();
+                #[cfg(not(target_os = "windows"))]
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            #[cfg(target_os = "windows")]
+            if response.dragged() {
+                crate::panel::drag_move(ui.ctx().pixels_per_point());
+            }
+            #[cfg(target_os = "windows")]
+            if response.drag_stopped() {
+                crate::panel::drag_stop();
             }
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);

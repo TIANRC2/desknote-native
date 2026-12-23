@@ -24,6 +24,9 @@ const WIDTH: i32 = 240;
 const HEIGHT: i32 = 360;
 const GAP: i32 = 8;
 
+#[cfg(target_os = "windows")]
+pub(crate) use imp::{drag_move, drag_start, drag_stop};
+
 pub enum PanelAction {
     Hide,
     Paste(usize),

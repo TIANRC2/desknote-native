@@ -11,18 +11,18 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, GUITHREADINFO, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, WM_MOUSEACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    FindWindowExW, GetAncestor, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW,
+    SetWindowPos, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GUITHREADINFO, MA_NOACTIVATE,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_MOUSEACTIVATE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use super::*;
 
 static NO_ACTIVATE_HWND: AtomicIsize = AtomicIsize::new(0);
-// 手动拖动：记录按下时的鼠标屏幕坐标和窗口左上角（物理像素）
-static DRAG: LazyLock<Mutex<Option<(i32, i32, i32, i32)>>> = LazyLock::new(Default::default);
+// 手动拖动：窗口句柄、按下时的鼠标屏幕坐标和窗口左上角（物理像素）
+static DRAG: LazyLock<Mutex<Option<(isize, i32, i32, i32, i32)>>> = LazyLock::new(Default::default);
 
 pub fn anchor_position(thread: u32) -> Option<(i32, i32)> {
     let point = caret_point(thread).or_else(cursor_point)?;
@@ -118,32 +118,26 @@ unsafe extern "system" fn no_activate(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-fn panel_hwnd() -> Option<HWND> {
-    let hwnd = HWND(NO_ACTIVATE_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
-    (!hwnd.0.is_null()).then_some(hwnd)
-}
-
-// egui 的 StartDrag 要求窗口有焦点，不可激活面板永远不满足；直接自己移动窗口
+// 不用 StartDrag：那会走系统标题栏拖动，鼠标到屏幕边缘时触发 Aero 分屏/贴靠；
+// 桌面下直接 SetWindowPos 移动窗口。面板不可激活（无前台句柄），便笺在收起时也共用这里
 pub fn drag_start() {
-    let Some(hwnd) = panel_hwnd() else {
-        return;
-    };
     let mut cursor = POINT::default();
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cursor);
-        let _ = GetWindowRect(hwnd, &mut rect);
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
     }
-    *DRAG.lock().unwrap() = Some((cursor.x, cursor.y, rect.left, rect.top));
+    let hwnd = unsafe { GetAncestor(WindowFromPoint(cursor), GA_ROOT) };
+    let mut rect = RECT::default();
+    if hwnd.0.is_null() || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    *DRAG.lock().unwrap() = Some((hwnd.0 as isize, cursor.x, cursor.y, rect.left, rect.top));
 }
 
 pub fn drag_move(scale: f32) {
-    let Some((sx, sy, left, top)) = *DRAG.lock().unwrap() else {
+    let Some((hwnd, sx, sy, left, top)) = *DRAG.lock().unwrap() else {
         return;
     };
-    let Some(hwnd) = panel_hwnd() else {
-        return;
-    };
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return;
