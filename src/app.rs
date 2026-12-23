@@ -3956,9 +3956,8 @@ impl DesknoteApp {
         self.save_wait = None;
         self.confirm = None;
         if self.hide_on_close() {
-            self.doc = NoteDoc::from_html(&self.saved_html.clone());
-            self.editor.document_replaced();
-            self.editor.select(self.doc.caret_at_start());
+            // 关闭到后台即结束当前便签；再次打开和后台自动添加都落到新便笺
+            self.new_note();
             self.textures.clear();
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         } else {
@@ -4498,7 +4497,7 @@ impl DesknoteApp {
                 self.confirm = Some(Pending::Close);
             } else if self.hide_on_close() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
-                ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                self.finish_close(ui.ctx());
             } else {
                 self.should_close = true;
             }
