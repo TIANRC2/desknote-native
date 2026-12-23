@@ -21,6 +21,8 @@ use crate::document::Media;
 use crate::settings;
 
 const RECORD_LIMIT: usize = 20;
+/// 同一次复制里剪贴板可能被源程序重复写入；这段时间内相同内容仍算同一次复制。
+const SAME_COPY_WINDOW: Duration = Duration::from_secs(3);
 
 static ENABLED_IMAGE: AtomicBool = AtomicBool::new(true);
 static ENABLED_TEXT: AtomicBool = AtomicBool::new(true);
@@ -73,6 +75,8 @@ struct Record {
     hash: u64,
     target: u64,
     sequence: u32,
+    active: bool,
+    at: Instant,
 }
 
 enum Content {
@@ -170,11 +174,7 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                if history {
-                    consume_record(record, sequence);
-                } else {
-                    put_back(record, sequence);
-                }
+                handle_matching(record, sequence, history);
                 return;
             }
             if history {
@@ -208,11 +208,7 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                if history {
-                    consume_record(record, sequence);
-                } else {
-                    put_back(record, sequence);
-                }
+                handle_matching(record, sequence, history);
                 return;
             }
             if history {
@@ -232,11 +228,7 @@ fn poll() {
                 return;
             }
             if let Some(record) = take_matching(hash) {
-                if history {
-                    consume_record(record, sequence);
-                } else {
-                    put_back(record, sequence);
-                }
+                handle_matching(record, sequence, history);
                 return;
             }
             if history {
@@ -315,18 +307,23 @@ fn take_new_content() -> Option<(Content, u32)> {
     Some((content, current))
 }
 
-fn consume_on_paste() {
-    if RECORDS.lock().unwrap().is_empty() {
+pub fn consume_on_paste() {
+    if !RECORDS.lock().unwrap().iter().any(|record| record.active) {
         return;
     }
     let _guard = crate::clipboard::io_lock();
     let sequence = imp::sequence();
-    if sequence != 0 && sequence == LAST_CONSUMED_SEQ.load(Ordering::Relaxed) {
+    if sequence != 0
+        && (sequence == LAST_CONSUMED_SEQ.load(Ordering::Relaxed)
+            || sequence == crate::clipboard::written_sequence())
+    {
         return;
     }
     let quick = {
         let records = RECORDS.lock().unwrap();
-        records.iter().rposition(|record| record.sequence == sequence)
+        records
+            .iter()
+            .rposition(|record| record.active && record.sequence == sequence)
     };
     let index = match quick {
         Some(index) => Some(index),
@@ -343,7 +340,9 @@ fn consume_on_paste() {
                 Content::Files(paths) => files_fingerprint(paths),
             };
             let records = RECORDS.lock().unwrap();
-            records.iter().rposition(|record| record.hash == hash)
+            records
+                .iter()
+                .rposition(|record| record.active && record.hash == hash)
         }
     };
     let Some(index) = index else { return };
@@ -422,6 +421,20 @@ fn take_matching(hash: u64) -> Option<Record> {
     Some(records.remove(index))
 }
 
+/// 剪贴板又出现与已有自动条目相同的内容：
+/// 同一次复制内重复写入时继续可被粘贴消费；过一段时间后再复制，说明这份内容已保存，
+/// 转为普通内容，后续粘贴不再删除它。
+fn handle_matching(mut record: Record, sequence: u32, history: bool) {
+    if history && record.active {
+        consume_record(record, sequence);
+        return;
+    }
+    if record.at.elapsed() > SAME_COPY_WINDOW {
+        record.active = false;
+    }
+    put_back(record, sequence);
+}
+
 fn put_back(mut record: Record, sequence: u32) {
     record.sequence = sequence;
     let mut records = RECORDS.lock().unwrap();
@@ -451,6 +464,8 @@ fn remember(id: u64, hash: u64, sequence: u32, target: u64) {
         hash,
         target,
         sequence,
+        active: true,
+        at: Instant::now(),
     });
     if records.len() > RECORD_LIMIT {
         records.remove(0);
@@ -499,5 +514,39 @@ mod tests {
     fn fingerprints_normalize_text() {
         assert_eq!(text_fingerprint("a\r\nb\rc"), text_fingerprint("a\nb\nc"));
         assert_ne!(files_fingerprint(&[PathBuf::from("a")]), files_fingerprint(&[PathBuf::from("b")]));
+    }
+
+    #[test]
+    fn recopy_settles_old_entry_but_keeps_recent_one() {
+        let old = Record {
+            id: 1,
+            hash: 11,
+            target: 1,
+            sequence: 1,
+            active: true,
+            at: Instant::now() - Duration::from_secs(5),
+        };
+        handle_matching(old, 2, false);
+        let records = RECORDS.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].active);
+        assert_eq!(records[0].sequence, 2);
+        drop(records);
+        RECORDS.lock().unwrap().clear();
+
+        let recent = Record {
+            id: 2,
+            hash: 12,
+            target: 1,
+            sequence: 3,
+            active: true,
+            at: Instant::now(),
+        };
+        handle_matching(recent, 4, false);
+        let records = RECORDS.lock().unwrap();
+        assert!(records[0].active);
+        assert_eq!(records[0].sequence, 4);
+        drop(records);
+        RECORDS.lock().unwrap().clear();
     }
 }

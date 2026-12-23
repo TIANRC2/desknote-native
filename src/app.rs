@@ -1583,6 +1583,9 @@ impl DesknoteApp {
         if pasted_images.is_empty() && dropped.is_empty() {
             return false;
         }
+        if !pasted_images.is_empty() {
+            crate::autoadd::consume_on_paste();
+        }
         let mut changed = false;
         for image in pasted_images {
             match media_from_color_image(&self.store, &image) {
@@ -4902,6 +4905,10 @@ impl DesknoteApp {
                                 if let Some(entry) = own_entry.filter(|entry| entry.media_only()) {
                                     self.paste_history_entry(&entry);
                                 }
+                            }
+                            if can_self_paste && (paste_key || has_paste_event) {
+                                // 便笺内粘贴不依赖全局键盘钩子，直接移除对应的自动添加条目
+                                crate::autoadd::consume_on_paste();
                             }
                             if !input_changed
                                 && !want_cut
