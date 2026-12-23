@@ -457,6 +457,7 @@ pub struct DesknoteApp {
     settings_cache_dir: String,
     settings_cache_status: Option<String>,
     settings_delete_on_paste: bool,
+    settings_collapse_on_top: bool,
     settings_autostart: bool,
     focus_pending: bool,
     is_root: bool,
@@ -547,6 +548,7 @@ impl DesknoteApp {
             settings_cache_dir: String::new(),
             settings_cache_status: None,
             settings_delete_on_paste: false,
+            settings_collapse_on_top: true,
             settings_autostart: false,
             focus_pending: false,
             is_root,
@@ -1197,6 +1199,12 @@ impl DesknoteApp {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(200.0, 120.0)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(220.0, 150.0)));
+            let level = if settings::collapse_on_top() {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
             self.collapsed = true;
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
@@ -1204,6 +1212,7 @@ impl DesknoteApp {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(640.0, 480.0)));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             if self.expanded_maximized {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
@@ -2916,6 +2925,7 @@ impl DesknoteApp {
                     .unwrap_or_default();
                 self.settings_cache_status = None;
                 self.settings_delete_on_paste = settings::delete_on_paste();
+                self.settings_collapse_on_top = settings::collapse_on_top();
                 self.settings_autostart = settings::autostart_enabled();
                 self.settings_open = true;
             }
@@ -3245,6 +3255,26 @@ impl DesknoteApp {
                                             self.settings_autostart = before;
                                             self.settings_error = Some(format!("设置开机自启失败：{error}"));
                                         }
+                                    }
+                                }
+                                let row = settings_row(ui, content_w, 46.0, false, "收纳后置顶", None);
+                                let sw = Rect::from_min_size(
+                                    pos2(row.max.x - 36.0, row.center().y - 10.0),
+                                    egui::vec2(36.0, 20.0),
+                                );
+                                let mut checked = self.settings_collapse_on_top;
+                                if ui::switch(
+                                    ui,
+                                    Id::unique(("set-collapse-top", self.instance_id)),
+                                    sw,
+                                    &mut checked,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_collapse_on_top = checked;
+                                    let value = if checked { "on" } else { "off" };
+                                    if let Err(error) = settings::set("desknote.collapseOnTop", Some(value)) {
+                                        self.settings_error = Some(format!("保存失败：{error}"));
                                     }
                                 }
 
@@ -4720,8 +4750,9 @@ impl DesknoteApp {
             || self.confirm.is_some()
             || self.delete_confirm
             || self.viewer.is_some();
+        let mut collapse_grip_hovered = None;
         if self.collapsed {
-            let grip = Rect::from_min_size(screen.min, egui::vec2(screen.width(), 12.0));
+            let grip = Rect::from_min_size(screen.min, egui::vec2(screen.width(), 16.0));
             let response = ui.interact(
                 grip,
                 Id::unique(("collapse-grip", self.instance_id)),
@@ -4730,6 +4761,10 @@ impl DesknoteApp {
             if response.drag_started() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            collapse_grip_hovered = Some(response.hovered());
         }
         let ink = ui::ink();
         let matches = if self.find_open {
@@ -4748,7 +4783,7 @@ impl DesknoteApp {
                         let background = (!overlay_blocked).then(|| {
                             let mut rect = ui.clip_rect();
                             if self.collapsed {
-                                rect.min.y = rect.min.y.max(screen.min.y + 12.0);
+                                rect.min.y = rect.min.y.max(screen.min.y + 14.5);
                             }
                             ui.interact(
                                 rect,
@@ -4869,13 +4904,14 @@ impl DesknoteApp {
                         let collapsed = self.collapsed;
                         let full_w = ui.available_width();
                         let page_pad = if collapsed {
-                            16.0
+                            // 与左上角点阵最左侧外缘（圆心 8px - 半径 1.5px）对齐
+                            6.5
                         } else if screen.width() <= 720.0 {
                             22.0
                         } else {
                             48.0
                         };
-                        ui.add_space(if collapsed { 12.0 } else { 68.0 });
+                        ui.add_space(if collapsed { 14.5 } else { 68.0 });
                         let inner_w = (full_w - 2.0 * page_pad).max(if collapsed {
                             80.0
                         } else {
@@ -4890,14 +4926,14 @@ impl DesknoteApp {
                             self.draw_paragraph(ui, index, inner_w, page_pad, ink, &matches);
                         }
                         ui.spacing_mut().item_spacing.y = item_spacing_y;
-                        ui.add_space(if collapsed { 14.0 } else { 64.0 });
+                        ui.add_space(if collapsed { 14.5 } else { 64.0 });
                         let additive_overlay = (!overlay_blocked
                             && (ui.input(|input| input.modifiers.ctrl || input.modifiers.command)
                                 || self.marquee.is_some()))
                         .then(|| {
                             let mut rect = ui.clip_rect();
                             if self.collapsed {
-                                rect.min.y = rect.min.y.max(screen.min.y + 12.0);
+                                rect.min.y = rect.min.y.max(screen.min.y + 14.5);
                             }
                             ui.interact(
                                 rect,
@@ -4946,6 +4982,15 @@ impl DesknoteApp {
                     content_clip,
                 );
             });
+        if let Some(hovered) = collapse_grip_hovered {
+            let painter = ui.painter();
+            let color = if hovered { ui::ink2() } else { ui::ink3() };
+            // 首个点落在 8px 圆角半径的圆心处，与窗口圆角同心对齐
+            let origin = pos2(screen.min.x + 8.0, screen.min.y + 8.0);
+            for (dx, dy) in [(0.0, 0.0), (4.0, 0.0), (8.0, 0.0), (0.0, 5.0), (4.0, 5.0), (8.0, 5.0)] {
+                painter.circle_filled(pos2(origin.x + dx, origin.y + dy), 1.5, color);
+            }
+        }
         // 便签名输入框在本帧绘制时才会产生提交/取消标记，需在绘制后处理
         if title_cancel {
             self.title_editing = false;

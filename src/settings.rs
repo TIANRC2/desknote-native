@@ -92,6 +92,13 @@ pub fn default_cache_dir() -> PathBuf {
     imp::data_dir().unwrap_or_default().join("files")
 }
 
+pub fn collapse_on_top() -> bool {
+    load()
+        .get("desknote.collapseOnTop")
+        .and_then(|value| value.as_str())
+        .is_none_or(|value| value != "off")
+}
+
 pub fn delete_on_paste() -> bool {
     load()
         .get("desknote.deleteOnPaste")
