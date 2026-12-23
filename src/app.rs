@@ -3905,9 +3905,9 @@ impl DesknoteApp {
                                 }
                                 ui.add_space(8.0);
                                 if cfg!(target_os = "macos") {
-                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 ⌘、⌥、⇧ 或 Ctrl）；Esc 或点击其他区域可取消录制，录制时会临时暂停全局热键。");
+                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 ⌘、⌥、⇧ 或 Ctrl）；Esc 或点击其他区域可取消录制。");
                                 } else {
-                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 Ctrl、Alt、Shift 或 Win）；Esc 或点击其他区域可取消录制，录制时会临时暂停全局热键。");
+                                    settings_note(ui, content_w, "点击按键后按下新的组合（至少带 Ctrl、Alt、Shift 或 Win）；Esc 或点击其他区域可取消录制。");
                                 }
                                 if let Some(error) = &self.shortcuts_error {
                                     settings_error(ui, content_w, error);
