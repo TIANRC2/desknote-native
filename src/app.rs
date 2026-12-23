@@ -5038,6 +5038,19 @@ impl DesknoteApp {
                 painter.circle_filled(pos2(origin.x + dx, origin.y + dy), 1.5, color);
             }
         }
+        if self.collapsed {
+            let painter = ui.painter();
+            let font = FontId::new(13.0, FontFamily::Name("bold".into()));
+            let galley = fit_text(painter, &self.title, (screen.width() - 48.0).max(24.0), font, ui::ink());
+            painter.galley(
+                pos2(
+                    screen.center().x - galley.size().x / 2.0,
+                    screen.min.y + 10.5 - galley.size().y / 2.0,
+                ),
+                galley,
+                ui::ink(),
+            );
+        }
         if let Some(center) = collapse_close {
             let hit = Rect::from_center_size(center, egui::vec2(20.0, 20.0));
             let response = ui.interact(hit, Id::unique(("collapse-close", self.instance_id)), Sense::click());
