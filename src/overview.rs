@@ -901,6 +901,19 @@ impl Overview {
             );
             match outcome {
                 ui::MenuOutcome::Open => self.popup = Some(popup),
+                ui::MenuOutcome::Reopen(pos) => {
+                    let kind = self
+                        .card_rects
+                        .iter()
+                        .find(|(_, rect)| rect.contains(pos))
+                        .map(|(path, _)| MenuKind::Card(path.clone()))
+                        .unwrap_or(MenuKind::Background);
+                    self.popup = Some(OverviewPopup {
+                        pos,
+                        kind,
+                        opened: now,
+                    });
+                }
                 ui::MenuOutcome::Dismissed => {
                     if (now - popup.opened).abs() < 0.0001 {
                         self.popup = Some(popup);

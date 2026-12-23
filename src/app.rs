@@ -2199,6 +2199,7 @@ impl DesknoteApp {
             ) {
                 ui::MenuOutcome::Chosen(0) => copy_image_now = true,
                 ui::MenuOutcome::Open => viewer.menu = Some(menu_pos),
+                ui::MenuOutcome::Reopen(pos) => viewer.menu = Some(pos),
                 ui::MenuOutcome::Dismissed => {}
                 _ => {}
             }
@@ -5236,6 +5237,13 @@ impl DesknoteApp {
             );
             match outcome {
                 ui::MenuOutcome::Open => self.popup = Some(popup),
+                ui::MenuOutcome::Reopen(pos) => {
+                    self.popup = Some(PopupState {
+                        pos,
+                        kind: popup.kind,
+                        opened: now,
+                    });
+                }
                 ui::MenuOutcome::Dismissed => {
                     if (now - popup.opened).abs() < 0.0001 {
                         self.popup = Some(popup);

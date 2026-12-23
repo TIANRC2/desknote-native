@@ -1084,6 +1084,8 @@ pub enum MenuOutcome {
     Open,
     Chosen(usize),
     Dismissed,
+    /// 在菜单外再次右键：关闭旧菜单并在新位置重新打开
+    Reopen(Pos2),
 }
 
 /// Custom popup menu with white card, hover plate, optional shortcut hints.
@@ -1129,7 +1131,11 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
             if response.clicked() || response.secondary_clicked() {
                 let pointer = response.interact_pointer_pos().unwrap_or(Pos2::ZERO);
                 if !card.contains(pointer) {
-                    outcome = MenuOutcome::Dismissed;
+                    outcome = if response.secondary_clicked() {
+                        MenuOutcome::Reopen(pointer)
+                    } else {
+                        MenuOutcome::Dismissed
+                    };
                 }
             }
         });
@@ -1220,4 +1226,72 @@ pub fn popup_menu(ctx: &egui::Context, id: Id, pos: Pos2, rows: &[MenuRow], widt
             }
         });
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn popup_outcome(button: egui::PointerButton) -> MenuOutcome {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let pos = Pos2::new(100.0, 100.0);
+        let rows = [MenuRow::Item(MenuEntry {
+            label: "复制".to_string(),
+            hint: None,
+            icon: None,
+            destructive: false,
+            enabled: true,
+        })];
+        let click = Pos2::new(500.0, 400.0);
+        let run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut outcome = MenuOutcome::Open;
+            let mut out = ctx.run_ui(input, |ui| {
+                outcome = popup_menu(ui.ctx(), Id::unique("test-menu"), pos, &rows, 160.0);
+            });
+            out.textures_delta.clear();
+            outcome
+        };
+        run(vec![]);
+        run(vec![egui::Event::PointerMoved(click)]);
+        run(vec![
+            egui::Event::PointerMoved(click),
+            egui::Event::PointerButton {
+                pos: click,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        run(vec![
+            egui::Event::PointerMoved(click),
+            egui::Event::PointerButton {
+                pos: click,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ])
+    }
+
+    #[test]
+    fn outside_right_click_reopens_at_pointer() {
+        match popup_outcome(egui::PointerButton::Secondary) {
+            MenuOutcome::Reopen(pos) => assert_eq!(pos, Pos2::new(500.0, 400.0)),
+            _ => panic!("expected Reopen"),
+        }
+    }
+
+    #[test]
+    fn outside_left_click_dismisses() {
+        assert!(matches!(
+            popup_outcome(egui::PointerButton::Primary),
+            MenuOutcome::Dismissed
+        ));
+    }
 }
