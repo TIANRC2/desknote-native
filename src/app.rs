@@ -3185,8 +3185,8 @@ impl DesknoteApp {
                                 settings_title(ui, content_w, "外观");
                                 let row = settings_row(ui, content_w, 46.0, true, "主题", None);
                                 let seg_rect = Rect::from_min_size(
-                                    pos2(row.max.x - 204.0, row.center().y - 14.0),
-                                    egui::vec2(204.0, 28.0),
+                                    pos2(row.max.x - 204.0, row.center().y - 16.0),
+                                    egui::vec2(204.0, 32.0),
                                 );
                                 let selected = match crate::theme::mode() {
                                     crate::theme::Mode::System => 0,
@@ -3394,8 +3394,8 @@ impl DesknoteApp {
                                 }
                                 let row = settings_row(ui, content_w, 46.0, false, "附件保存方式", None);
                                 let seg_rect = Rect::from_min_size(
-                                    pos2(row.max.x - 168.0, row.center().y - 14.0),
-                                    egui::vec2(168.0, 28.0),
+                                    pos2(row.max.x - 168.0, row.center().y - 16.0),
+                                    egui::vec2(168.0, 32.0),
                                 );
                                 let selected = usize::from(self.settings_attachment_reference);
                                 if let Some(choice) = ui::segmented(

@@ -930,10 +930,11 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
         return crate::native::take_click(id).filter(|&index| index != selected && index < labels.len());
     }
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, radius(9.0), segment_bg());
+    let corner = rect.height() / 2.0;
+    painter.rect_filled(rect, radius(corner), segment_bg());
     painter.rect_stroke(
         rect,
-        radius(9.0),
+        radius(corner),
         Stroke::new(1.0, alpha(ink(), 16)),
         StrokeKind::Inside,
     );
@@ -946,11 +947,12 @@ pub fn segmented(ui: &mut Ui, id: Id, rect: Rect, labels: &[&str], selected: usi
         );
         if index == selected {
             let thumb = tab.shrink(2.0);
-            shadow(&painter, thumb, 7.0, [0, 1], 3, 0, Color32::from_black_alpha(24));
-            painter.rect_filled(thumb, radius(7.0), segment_thumb());
+            let thumb_corner = thumb.height() / 2.0;
+            shadow(&painter, thumb, thumb_corner, [0, 1], 3, 0, Color32::from_black_alpha(24));
+            painter.rect_filled(thumb, radius(thumb_corner), segment_thumb());
             painter.rect_stroke(
                 thumb,
-                radius(7.0),
+                radius(thumb_corner),
                 Stroke::new(1.0, alpha(ink(), 18)),
                 StrokeKind::Inside,
             );
