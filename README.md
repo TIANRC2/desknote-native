@@ -4,12 +4,12 @@
 
 # Desknote Native
 
-面向 Windows 的轻量内容暂存便笺：把说明文字、截图和文件整理在一篇便笺里，选好后一次复制，再投进聊天窗口、工单或 harness。目标窗口只需要一个输入框，不必在里面存草稿。
+面向 Windows 与 macOS 的轻量内容暂存便笺：把说明文字、截图和文件整理在一篇便笺里，选好后一次复制，再投进聊天窗口、工单或 harness。目标窗口只需要一个输入框，不必在里面存草稿。
 
-Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui 直接绘制，不再依赖 WebView2，整个应用是单进程；沿用原版保存的 HTML 便笺、附件缓存与 `settings.json`，已有便笺可以直接打开。
+Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui 直接绘制（Windows 用 OpenGL，macOS 用 wgpu/Metal），不再依赖 WebView2，整个应用是单进程；沿用原版保存的 HTML 便笺、附件缓存与 `settings.json`，已有便笺可以直接打开。
 
 [![版本](https://img.shields.io/badge/version-0.6.13-blue.svg)](Cargo.toml)
-[![平台](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#运行要求)
+[![平台](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0078D6.svg)](#运行要求)
 [![技术栈](https://img.shields.io/badge/stack-Rust%20%7C%20egui-888.svg)](#开发与构建)
 
 <img src="docs/screenshots/editor.png" alt="便笺里混排的文字、截图和附件" width="560" />
@@ -17,17 +17,18 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 ## 为什么用原生版
 
 - **单进程、低内存**：普通便笺单窗口 Working Set 约 79 MB，原 Tauri/WebView2 版需要 7 个进程、300 MB 以上。
-- **数据兼容**：与原版共用 `%LOCALAPPDATA%\com.desknote.app` 下的设置、附件缓存和 `attachments.json`；附件按内容哈希复用，Tiptap HTML 片段原样读写。
+- **数据兼容**：与原版共用应用数据目录（Windows `%LOCALAPPDATA%\com.desknote.app`，macOS `~/Library/Application Support/com.desknote.app`）下的设置、附件缓存和 `attachments.json`；附件按内容哈希复用，Tiptap HTML 片段原样读写。
 - **功能对齐**：多窗口便笺、富文本编辑、图片查看与标注、全部便笺总览、托盘常驻、全局热键、剪贴板历史与剪贴栏、自动添加与用后即移除均已迁移。
 - **单文件运行**：便携版只有一个可执行文件，不依赖 WebView2 或其他运行时。
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_Native_0.6.13_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote Native`）或 `Desknote_Native_0.6.13_x64-portable.zip` 便携版。
-2. 打开 Desknote Native，在设置里按需开启「截图自动添加」「文字自动添加」「文件自动添加」。
-3. 在别的应用里截图或复制内容，会自动进入最近打开的便笺；也可以在编辑区直接输入，或拖入图片、日志、PDF、表格等文件。
-4. 在便笺里复核、整理；框选要发送的内容按 `Ctrl+C`，一次复制文字、图片和附件，再用全局粘贴热键投给当前窗口，或打开剪贴栏选择最近 5 条。
-5. 按 `Ctrl+S` 保存为本地 HTML 便笺；关闭窗口默认后台运行到托盘。也可以从命令行打开指定便笺：`DesknoteNative.exe path\to\note.html`。
+1. Windows：从 [Releases](https://github.com/TIANRC2/desknote-native/releases) 下载 `Desknote_Native_0.6.13_x64-setup.exe`（默认安装到 `%LOCALAPPDATA%\Programs\Desknote Native`）或 `Desknote_Native_0.6.13_x64-portable.zip` 便携版。
+2. macOS：下载 `Desknote_Native_0.6.13_macOS.zip`，解压后把 `Desknote Native.app` 拖进「应用程序」；应用未公证，首次打开需右键 → 打开，并按[运行要求](#运行要求)授予辅助功能与输入监控。
+3. 打开 Desknote Native，在设置里按需开启「截图自动添加」「文字自动添加」「文件自动添加」。
+4. 在别的应用里截图或复制内容，会自动进入最近打开的便笺；也可以在编辑区直接输入，或拖入图片、日志、PDF、表格等文件。
+5. 在便笺里复核、整理；框选要发送的内容按 `Ctrl+C`，一次复制文字、图片和附件，再用全局粘贴热键投给当前窗口，或打开剪贴栏选择最近 5 条。
+6. 按 `Ctrl+S` 保存为本地 HTML 便笺；关闭窗口默认后台运行到托盘。也可以从命令行打开指定便笺：`DesknoteNative.exe path\to\note.html`（macOS 用 `open -n -a "Desknote Native.app" --args path/to/note.html`）。
 
 ## 功能
 
@@ -44,7 +45,7 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 ### 剪贴板与投递
 
 - 一次复制多格式：`Ctrl+C`/`Ctrl+X` 同时写入 `CF_HDROP`（按选区顺序导出的文件路径）、`CF_HTML`（图片引用改为临时文件）和 `CF_UNICODETEXT`；`Ctrl+V` 优先读取剪贴板 HTML 保留格式。
-- 在便笺里复制时把最近 5 条记入内存历史；全局热键（默认 `Ctrl+Alt+Shift+V` 粘贴、`B` 剪贴栏、`N` 显示便笺，可在设置中重录）：粘贴键把最新一条投递给前台窗口，有图片或附件时先投文件列表再投文字；目标是便笺自身时直接插入光标处。
+- 在便笺里复制时把最近 5 条记入内存历史；全局热键（默认 `Ctrl+Alt+Shift+V` 粘贴、`B` 剪贴栏、`N` 显示便笺，macOS 显示为 `⌘/⌥/⇧`，可在「更多 → 快捷键」中重录）：粘贴键把最新一条投递给前台窗口，有图片或附件时先投文件列表再投文字；目标是便笺自身时直接插入光标处。
 - 剪贴栏面板：置顶、不进任务栏、尽量不抢焦点，贴着输入光标或鼠标弹出并在屏幕边缘翻转；列出最近 5 条历史（预览、相对时间、图片/文件数量），支持清空、标题栏拖动、点击外部自动收起；点击条目投递给呼出前的窗口，目标失效时退回系统剪贴板。
 
 <img src="docs/screenshots/clipboard.png" alt="剪贴栏：最近 5 条剪贴板历史" width="200" />
@@ -61,7 +62,7 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 <img src="docs/screenshots/overview-select.png" alt="总览选择模式与批量删除" width="720" />
 - 系统托盘：左键打开便笺，右键菜单提供「打开便笺」「新建便笺」「全部便笺」「退出」；关闭主窗口可选择后台运行（默认）或退出，托盘创建失败时自动退回直接退出；关闭到后台后再打开会换成全新便笺，后台期间自动添加的内容进入该新便笺。
 - 系统集成：开机自启写入 HKCU Run（`--autostart` 启动时隐藏到托盘）；本地端口单实例，第二次启动会唤起已有实例或打开传入的便笺。
-- 设置页：浅色 / 深色 / 跟随系统的主题切换、新便笺默认保存目录、三个全局热键录制、自动添加开关、粘贴后删除原文、关闭行为、开机自启、附件保存方式、附件缓存位置迁移与恢复默认、「立即清理」无引用缓存（保留当前文档与历史引用，删除超过 5 分钟的无引用文件）、版本号。
+- 设置页：浅色 / 深色 / 跟随系统的主题切换、新便笺默认保存目录、自动添加开关、粘贴后删除原文、关闭到后台运行、开机自启、收纳后置顶、附件保存方式、附件缓存位置迁移与恢复默认、「立即清理」无引用缓存（保留当前文档与历史引用，删除超过 5 分钟的无引用文件）、版本号。
 
 ## 快捷键
 
@@ -74,20 +75,20 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 | `Ctrl+Shift+M`                             | 收纳 / 展开窗口                                 |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+A`  | 复制 / 剪切 / 粘贴 / 全选                         |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U`             | 加粗 / 斜体 / 下划线                             |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`       | 撤销 / 重做                                   |
+| `Ctrl+Z` / `Ctrl+Shift+Z`                 | 撤销 / 重做                                   |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滚轮` | 放大 / 缩小 / 恢复 100% / 缩放                    |
 | `Ctrl+Alt+Shift+V`                         | 把最近一条复制投递给当前窗口                            |
 | `Ctrl+Alt+Shift+B`                         | 打开 / 关闭剪贴栏                                |
 | `Ctrl+Alt+Shift+N`                         | 显示便笺窗口（后台运行时唤回）                           |
 | `←` / `→` / `Esc`（图片查看器）                   | 上一张 / 下一张 / 关闭                            |
 
-三个全局热键均可在设置中点击录制；录制时全局热键临时暂停，`Esc` 取消。
+表中便笺快捷键（新建、打开、保存、总览、查找、收纳、缩放、撤销/重做、剪切/复制/粘贴、全选）和三个全局热键都在顶部「更多 → 快捷键」面板中点击录制；录制时全局热键临时暂停，`Esc` 取消。
 
 ## 运行要求
 
-- **macOS 26+**（Tahoe，Apple Silicon / Intel）：顶部工具栏与各按钮/开关/分段控件使用 AppKit 原生控件（NSButton/NSSwitch/NSSegmentedControl，macOS 26 自动呈现液态玻璃外观）；剪贴板、全局热键、托盘与单实例通过 AppKit/CoreGraphics（`objc2`）调用。首次使用全局热键投递与「用后即移除」需要在「系统设置 → 隐私与安全性」里授权**辅助功能**与**输入监控**（设置页会显示状态与「去授权」按钮）；未授权时热键投递会退回为复制到剪贴板，自动添加仍可用。
-- Windows 10/11 x64。剪贴板多格式、全局热键、托盘与单实例均直接使用 Win32 API，其他平台暂不支持。
-- 无需 WebView2，无需安装任何运行时。
+- **Windows 10/11 x64**：剪贴板多格式、全局热键、托盘与单实例均直接使用 Win32 API。
+- **macOS 26+**（Tahoe；Releases 只提供 Apple Silicon 包，Intel 需从源码构建）：顶部工具栏与各按钮/开关/分段控件使用 AppKit 原生控件（NSButton/NSSwitch/NSSegmentedControl，macOS 26 自动呈现液态玻璃外观）；剪贴板、全局热键、托盘与单实例通过 AppKit/CoreGraphics（`objc2`）调用。首次使用全局热键投递与「用后即移除」需要在「系统设置 → 隐私与安全性」里授权**辅助功能**与**输入监控**（设置页会显示状态与「去授权」按钮）；未授权时热键投递会退回为复制到剪贴板，自动添加仍可用。
+- 无需 WebView2 或其他运行时，其他平台暂不支持。
 
 ## 开发与构建
 
@@ -174,7 +175,8 @@ git push origin v0.6.13
 - `src/clipboard.rs` — 系统剪贴板多格式读写与临时文件。
 - `src/history.rs`、`src/panel.rs`、`src/hotkeys.rs` — 剪贴板历史、剪贴栏面板与全局热键。
 - `src/autoadd.rs`、`src/deletepaste.rs` — 自动添加、用后即移除与粘贴后删除原文。
-- `src/tray.rs`、`src/hud.rs`、`src/instance.rs`、`src/settings.rs`、`src/update.rs` — 系统托盘、状态提示、单实例、设置读写与自动更新（`src/update.rs` 负责检查、版本比较、签名校验，下载与安装分别在 `platform/update_win.rs`、`platform/update_mac.rs`）。
+- `src/tray.rs`、`src/hud.rs`、`src/instance.rs`、`src/settings.rs`、`src/shortcuts.rs`、`src/theme.rs`、`src/update.rs` — 系统托盘、状态提示、单实例、设置读写、可录制便笺快捷键、深浅色主题与自动更新（`src/update.rs` 负责检查、版本比较、签名校验，下载与安装分别在 `platform/update_win.rs`、`platform/update_mac.rs`）。
+- `src/native.rs`、`src/prompt.rs` — macOS 原生 AppKit 控件悬浮层，以及用独立视口显示的确认弹窗（避免收起窗口裁切）。
 - `src/platform/` — 平台实现：`*_win.rs`（Win32）与 `*_mac.rs`（AppKit / CoreGraphics / NSPasteboard / 原生控件悬浮层）。
 
 ## 实测内存
@@ -199,7 +201,7 @@ macOS 26（arm64）2026-12-21 实测（release 构建、单进程，winit + wgpu
 
 ## 已知限制
 
-- 热键录制支持 Win 修饰键，但系统保留的 Win 组合键仍可能被 Windows 拦截。
+- 便笺快捷键录制不支持 Win 键；全局热键录制支持 Win 修饰键，但系统保留的 Win 组合键仍可能被 Windows 拦截。
 - 便笺保存为单个 HTML 文件，不是笔记库，没有账号、同步或 Markdown。单独保存的附件依赖本地缓存；移动或重命名便笺后，在应用里重新打开一次以更新索引。
 - 多图复制不写位图，只认位图、不认文件列表的老应用拿不到全部图片。
 - macOS 版未公证，对外分发会被 Gatekeeper 拦截；正式分发需改用 Developer ID 签名并公证。未配置固定自签名证书时每次自动更新替换 `.app` 后需要到系统设置里重新授予辅助功能与输入监控权限。
