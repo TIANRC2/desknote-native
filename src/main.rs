@@ -28,7 +28,7 @@ fn main() -> eframe::Result {
     }
     let autostart = std::env::args().any(|arg| arg == "--autostart");
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1040.0, 860.0])
+        .with_inner_size([780.0, 645.0])
         .with_min_inner_size([640.0, 480.0])
         .with_title("Desknote Native")
         .with_visible(false);

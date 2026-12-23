@@ -5445,7 +5445,7 @@ impl NativeApp {
         let id = egui::ViewportId::from_hash_of(("note-window", n));
         let offset = 24.0 * (self.windows.len() as f32 - 1.0).min(8.0);
         let mut builder = egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 860.0])
+            .with_inner_size([780.0, 645.0])
             .with_min_inner_size([640.0, 480.0])
             .with_title("Desknote Native")
                 .with_position(egui::pos2(120.0 + offset, 80.0 + offset));
@@ -5928,7 +5928,7 @@ impl NativeApp {
         }
         let id = egui::ViewportId::from_hash_of("overview-window");
         let builder = egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 720.0])
+            .with_inner_size([780.0, 540.0])
             .with_min_inner_size([640.0, 480.0])
             .with_title("全部便笺");
         self.overview = Some((id, builder, Overview::new()));
