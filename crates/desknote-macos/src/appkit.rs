@@ -9,7 +9,7 @@ use desknote_core::attachments::{import_media, prepare_import};
 use desknote_core::document::Media;
 use desknote_macos::editor::{Change, Editor, Ticket};
 use desknote_macos::lab::Lab;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
@@ -20,8 +20,8 @@ use objc2_app_kit::{
     NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
-    NSTimer, ns_string,
+    NSArray, NSData, NSDate, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect,
+    NSRunLoop, NSSize, NSString, NSTimer, NSValue, ns_string,
 };
 
 type Completion = (Ticket, Result<Media, String>);
@@ -84,7 +84,10 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn closed(&self, _: &NSNotification) {
             self.stop_timer();
-            NSApplication::sharedApplication(self.mtm()).stop(None);
+            let app = NSApplication::sharedApplication(self.mtm());
+            if app.isRunning() {
+                app.stop(None);
+            }
         }
     }
 
@@ -497,6 +500,59 @@ fn menu(delegate: &Delegate) -> Retained<NSMenu> {
 }
 
 pub fn run(path: &Path, smoke: bool) -> Result<(), String> {
+    if !smoke {
+        return session(path, false).map(|_| ());
+    }
+    // A process exit can conceal a retained window or an NSTimer cycle.
+    // Drop local owners and deferred Cocoa references before each observation.
+    for round in 1..=3 {
+        let probe = autoreleasepool(|_| session(path, true))?.ok_or("未建立释放检查")?;
+        probe.check(round)?;
+    }
+    println!("AppKit T02 三轮检查通过。真人输入法、焦点切换和内存仍需实测。");
+    Ok(())
+}
+
+struct ReleaseProbe {
+    delegate: Weak<Delegate>,
+    window: Weak<NSWindow>,
+    view: Weak<NSTextView>,
+    storage: Weak<NSTextStorage>,
+}
+
+impl ReleaseProbe {
+    fn check(&self, round: usize) -> Result<(), String> {
+        // AppKit can defer cleanup to the next main run loop turn.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = [
+                ("Delegate", self.delegate.load().is_some()),
+                ("NSWindow", self.window.load().is_some()),
+                ("NSTextView", self.view.load().is_some()),
+                ("NSTextStorage", self.storage.load().is_some()),
+            ];
+            if alive.iter().all(|(_, retained)| !retained) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                let names: Vec<_> = alive
+                    .into_iter()
+                    .filter_map(|(name, alive)| alive.then_some(name))
+                    .collect();
+                return Err(format!(
+                    "第 {round} 轮关窗后两秒仍存活的对象为 {}",
+                    names.join(", ")
+                ));
+            }
+            autoreleasepool(|_| {
+                NSRunLoop::currentRunLoop()
+                    .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
+            });
+        }
+    }
+}
+
+fn session(path: &Path, smoke: bool) -> Result<Option<ReleaseProbe>, String> {
     let (lab, doc) = Lab::open(path)?;
     let mtm = MainThreadMarker::new().ok_or("需要在主线程运行")?;
     let app = NSApplication::sharedApplication(mtm);
@@ -561,10 +617,21 @@ pub fn run(path: &Path, smoke: bool) -> Result<(), String> {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.setMainMenu(Some(&menu(&delegate)));
     let result = if smoke {
-        smoke_test(&delegate)
+        let checked = smoke_test(&delegate);
+        // The smoke session only holds unsaved synthetic changes. Close without
+        // prompting and run the normal windowWillClose cleanup.
+        state.window.close();
+        checked.map(|_| {
+            Some(ReleaseProbe {
+                delegate: Weak::from_retained(&delegate),
+                window: Weak::from_retained(&state.window),
+                view: Weak::from_retained(&state.text),
+                storage: Weak::from_retained(&state.storage),
+            })
+        })
     } else {
         app.run();
-        Ok(())
+        Ok(None)
     };
     delegate.stop_timer();
     app.setMainMenu(None);
@@ -645,6 +712,50 @@ fn smoke_test(delegate: &Delegate) -> Result<(), String> {
     {
         return Err("撤销后内容与 T02 不同".into());
     }
-    println!("AppKit T02 通过，未测试真人输入法、焦点切换或内存");
+    // Two disjoint selections in different paragraphs. Read the real native
+    // ranges, but keep the selection payload off the user's pasteboard.
+    let first = "😀e\u{301}\u{fffc}";
+    let (left, _) = original
+        .split_once(first)
+        .ok_or("缺少表情、组合字符或图片")?;
+    let (right, _) = original.rsplit_once('\u{fffc}').ok_or("缺少文件卡片")?;
+    let a = NSRange::new(left.encode_utf16().count(), first.encode_utf16().count());
+    let b = NSRange::new(right.encode_utf16().count(), 1);
+    if a.location + a.length >= b.location {
+        return Err("T02 多选范围不正确".into());
+    }
+    // Both non-overlapping ranges are inside the restored storage.
+    let ranges = unsafe {
+        NSArray::from_retained_slice(&[NSValue::valueWithRange(a), NSValue::valueWithRange(b)])
+    };
+    text.setSelectedRanges(&ranges);
+    let selected = delegate.selection().ok_or("无法读取原生选区")?;
+    let (copied, plain) = state
+        .editor
+        .borrow()
+        .copy(&selected)
+        .ok_or("多选复制失败")?;
+    if selected.len() != 2
+        || plain != "😀e\u{301}"
+        || copied.matches("<img ").count() != 1
+        || copied.matches("data-file=").count() != 1
+        || copied.find("<img ") >= copied.find("data-file=")
+    {
+        return Err("多选复制丢失内容或顺序错误".into());
+    }
+    delegate.delete();
+    let remaining = state.storage.string().to_string();
+    if remaining.contains('😀')
+        || remaining.matches('\u{fffc}').count() != 1
+        || !state.editor.borrow_mut().history(false)
+    {
+        return Err("多选删除或撤销失败".into());
+    }
+    delegate.refresh(Some(0));
+    if state.editor.borrow().document().to_html() != before
+        || state.storage.string().to_string() != original
+    {
+        return Err("多选删除后一次撤销未恢复原文".into());
+    }
     Ok(())
 }
