@@ -199,3 +199,43 @@ impl Model for NoteDoc {
         self.0.apply(edit, new_step).map(point)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_editor_preserves_styled_media_and_groups_undo() {
+        let mut doc = NoteDoc::from_html("<p>原文</p>");
+        let fragment = doc
+            .fragment_from_html(
+                r#"<p><strong>甲😀</strong><img src="0123456789abcdef"></p><p>乙</p>"#,
+            )
+            .unwrap();
+        let end = doc
+            .paste_fragment(&Point::new(0, 1), &fragment, true)
+            .unwrap();
+        assert_eq!(end, Point::new(1, 1));
+        let from = Point::new(0, 1);
+        let to = Point::new(0, 3);
+        assert_eq!(doc.marked(&from, &to, Mark::Bold), Some(true));
+        doc.apply(
+            Edit::Format {
+                from: from.clone(),
+                to,
+                mark: Mark::Underline,
+                on: true,
+            },
+            false,
+        )
+        .unwrap();
+        let copied = doc.fragment(&from, &end).unwrap();
+        let html = doc.html(&copied).unwrap();
+        assert!(html.contains("<u>"));
+        assert!(html.contains("attachment://0123456789abcdef"));
+        assert_eq!(doc.text(&1).as_deref(), Some("乙文"));
+        assert!(doc.undo());
+        assert_eq!(doc.to_html(), "<p>原文</p>");
+        assert!(!doc.undo());
+    }
+}

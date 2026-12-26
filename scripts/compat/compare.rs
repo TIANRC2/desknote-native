@@ -18,10 +18,33 @@ fn check(input: &str) {
     );
     let canonical = old.to_html();
     assert_eq!(new.to_html(), canonical);
+    assert_eq!(adapter::NoteDoc::from_html(input).to_html(), canonical);
     let reopened_old = document::NoteDoc::from_html(&new.to_html());
     let reopened_new = shared::NoteDoc::from_html(&canonical);
     assert_eq!(reopened_old.to_html(), canonical);
     assert_eq!(reopened_new.to_html(), canonical);
+}
+
+fn compare_path(path: &std::path::Path) -> usize {
+    if path.is_symlink() {
+        return 0;
+    }
+    if path.is_dir() {
+        return path
+            .read_dir()
+            .unwrap()
+            .map(|item| compare_path(&item.unwrap().path()))
+            .sum();
+    }
+    if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html"))
+    {
+        check(&std::fs::read_to_string(path).unwrap());
+        return 1;
+    }
+    0
 }
 
 fn main() {
@@ -36,8 +59,9 @@ fn main() {
         count += 1;
     }
     for file in std::env::args_os().skip(1) {
-        check(&std::fs::read_to_string(file).unwrap());
-        count += 1;
+        let found = compare_path(std::path::Path::new(&file));
+        assert!(found > 0, "no HTML inputs");
+        count += found;
     }
     println!("v0.6.13 ↔ desknote-core: {count} documents matched");
 }

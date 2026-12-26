@@ -20,7 +20,7 @@ def between(text, start, end):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("samples", nargs="*", type=Path, help="Synthetic HTML files only")
+    parser.add_argument("samples", nargs="*", type=Path, help="Synthetic HTML files or fixture roots")
     parser.add_argument("--baseline-only", action="store_true")
     args = parser.parse_args()
     # Isolate obsolete dependencies and their tests from every application target.
@@ -50,14 +50,20 @@ egui_richedit = "0.18"
         if args.baseline_only:
             main += "fn main() {}"
         else:
+            (src / "adapter.rs").write_bytes((ROOT / "src/document.rs").read_bytes())
+            main += "#[allow(unused_imports)] mod adapter;\n"
             main += (Path(__file__).parent / "compare.rs").read_text()
         (src / "main.rs").write_text(main)
         def cargo(*cmd):
             subprocess.run(["cargo", *cmd], cwd=tmp, check=True)
         cargo("test", "--target-dir", str(ROOT / "target/compat"))
         if not args.baseline_only:
-            cargo("run", "--locked", "--target-dir", str(ROOT / "target/compat"), "--",
-                  *(str(p.resolve(strict=True)) for p in args.samples))
+            # Executing the binary directly also avoids printing all sample names.
+            cargo("build", "--locked", "--target-dir", str(ROOT / "target/compat"))
+            exe = ROOT / "target/compat/debug/desknote-compat"
+            if not exe.is_file():
+                exe = exe.with_suffix(".exe")
+            subprocess.run([exe, *(p.resolve(strict=True) for p in args.samples)], check=True)
 
 
 if __name__ == "__main__":
