@@ -553,12 +553,6 @@ fn same_file(a: &Path, b: &Path, len: u64) -> bool {
     true
 }
 
-/// Compatibility entry for the existing desktop settings page. Native callers
-/// use AttachmentStore::migrate_cache_dir to commit settings before pruning.
-pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<usize, String> {
-    move_cache(from, to, &BTreeSet::new(), || Ok(()))
-}
-
 fn move_cache(
     from: &Path,
     to: &Path,
@@ -967,12 +961,13 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let from = dir.join("old");
+        let from = dir.join("files");
         let to = dir.join("new");
         fs::create_dir_all(&from).unwrap();
         fs::write(from.join("0123456789abcdef"), b"blob").unwrap();
         fs::write(from.join("我的笔记.txt"), b"user").unwrap();
-        let moved = migrate_cache_dir(&from, &to).unwrap();
+        let mut store = AttachmentStore::open(&dir).unwrap();
+        let moved = store.migrate_cache_dir(&to, || Ok(())).unwrap();
         assert_eq!(moved, 1);
         assert!(to.join("0123456789abcdef").is_file());
         assert!(!from.join("0123456789abcdef").exists());

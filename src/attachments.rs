@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 
 use desknote_core::attachments as shared;
 pub use shared::{
-    PreparedFile, cleanup_now, is_link_key, link_media, migrate_cache_dir, mime_of,
+    PreparedFile, cleanup_now, is_link_key, link_media, mime_of,
     referenced_keys, valid_key_text,
 };
 
