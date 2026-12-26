@@ -456,6 +456,7 @@ pub struct DesknoteApp {
     settings_attachment_reference: bool,
     settings_cache_dir: String,
     settings_cache_status: Option<String>,
+    cache_changed: bool,
     settings_delete_on_paste: bool,
     settings_collapse_on_top: bool,
     settings_autostart: bool,
@@ -547,6 +548,7 @@ impl DesknoteApp {
             settings_attachment_reference: false,
             settings_cache_dir: String::new(),
             settings_cache_status: None,
+            cache_changed: false,
             settings_delete_on_paste: false,
             settings_collapse_on_top: true,
             settings_autostart: false,
@@ -1247,7 +1249,7 @@ impl DesknoteApp {
         if is_current {
             for mark in [Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike] {
                 if self.editor.marked(&self.doc, mark) == Some(true) {
-                    marks.set(mark, true);
+                    marks.set(crate::document::core_mark(mark), true);
                 }
             }
             return marks;
@@ -3097,6 +3099,31 @@ impl DesknoteApp {
         }
     }
 
+    fn switch_cache(&mut self, directory: Option<std::path::PathBuf>) {
+        if crate::attachments::has_active_imports() {
+            self.settings_error = Some("有文件正在导入，稍后再切换缓存目录".to_string());
+            return;
+        }
+        let value = directory.as_ref().map(|dir| dir.to_string_lossy().into_owned());
+        let target = directory.unwrap_or_else(settings::default_cache_dir);
+        let result = self.store.migrate_cache_dir(&target, || {
+            settings::set("desknote.cacheDir", value.as_deref())
+        });
+        match result {
+            Ok(_) => {
+                self.settings_cache_dir = value.unwrap_or_default();
+                self.settings_cache_status = Some(if self.settings_cache_dir.is_empty() {
+                    "已恢复默认缓存位置".to_string()
+                } else {
+                    "缓存已迁移到新位置".to_string()
+                });
+                self.settings_error = None;
+                self.cache_changed = true;
+            }
+            Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
+        }
+    }
+
     fn show_settings(&mut self, ui: &Ui) {
         if !self.settings_open {
             return;
@@ -3686,53 +3713,11 @@ impl DesknoteApp {
         }
         if pick_cache {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                if crate::attachments::has_active_imports() {
-                    self.settings_error = Some("有文件正在导入，稍后再切换缓存目录".to_string());
-                } else {
-                    let current = self.store.cache_dir().to_path_buf();
-                    let target = dir.clone();
-                    match crate::attachments::migrate_cache_dir(&current, &target) {
-                        Ok(_) => {
-                            let value = dir.to_string_lossy().into_owned();
-                            match settings::set("desknote.cacheDir", Some(&value)) {
-                                Ok(()) => {
-                                    self.store = AttachmentStore::load();
-                                    self.settings_cache_dir = value;
-                                    self.settings_cache_status =
-                                        Some("缓存已迁移到新位置".to_string());
-                                    self.settings_error = None;
-                                }
-                                Err(error) => {
-                                    self.settings_error = Some(format!("保存失败：{error}"))
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            self.settings_error = Some(format!("迁移缓存失败：{error}"))
-                        }
-                    }
-                }
+                self.switch_cache(Some(dir));
             }
         }
         if reset_cache {
-            if crate::attachments::has_active_imports() {
-                self.settings_error = Some("有文件正在导入，稍后再切换缓存目录".to_string());
-            } else {
-                let current = self.store.cache_dir().to_path_buf();
-                let target = settings::default_cache_dir();
-                match crate::attachments::migrate_cache_dir(&current, &target) {
-                    Ok(_) => match settings::set("desknote.cacheDir", None) {
-                        Ok(()) => {
-                            self.store = AttachmentStore::load();
-                            self.settings_cache_dir.clear();
-                            self.settings_cache_status = Some("已恢复默认缓存位置".to_string());
-                            self.settings_error = None;
-                        }
-                        Err(error) => self.settings_error = Some(format!("保存失败：{error}")),
-                    },
-                    Err(error) => self.settings_error = Some(format!("迁移缓存失败：{error}")),
-                }
-            }
+            self.switch_cache(None);
         }
         if open_cache {
             let dir = self.store.cache_dir().to_path_buf();
@@ -5766,6 +5751,19 @@ impl NativeApp {
         }
     }
 
+    // Apply a committed directory change before dispatching to another viewport.
+    fn refresh_cache_after(&mut self, index: usize) {
+        if !std::mem::take(&mut self.windows[index].2.cache_changed) {
+            return;
+        }
+        for (_, _, window) in &mut self.windows {
+            window.store = AttachmentStore::load();
+            window.settings_cache_dir = settings::cache_dir()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+    }
+
     fn process_attachment_events(&mut self) {
         let events = crate::attachments::take_events();
         if events.is_empty() {
@@ -6073,6 +6071,7 @@ impl eframe::App for NativeApp {
             self.show_overview_root(ui);
         } else {
             self.windows[0].2.ui_window(ui);
+            self.refresh_cache_after(0);
             if self.windows[0].2.window_focused {
                 self.last_active = Some(self.windows[0].2.instance_id());
             }
@@ -6120,6 +6119,7 @@ impl eframe::App for NativeApp {
             if window.take_open_overview_request() {
                 overview_request.get_or_insert(instance_id);
             }
+            self.refresh_cache_after(index);
             if closed {
                 remove.push(index);
             }

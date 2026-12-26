@@ -1,12 +1,11 @@
-//! Delete original note content after the copied payload is pasted elsewhere.
-
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+//! Legacy editor and platform callbacks for deferred selection removal.
 use std::sync::{LazyLock, Mutex};
 
+pub use desknote_core::deletepaste::doc_hash;
+use desknote_core::deletepaste::{CutEvent as Source, PendingDelete};
 use egui_richedit::Position;
 
-static PENDING: LazyLock<Mutex<Option<Pending>>> = LazyLock::new(Default::default);
+static PENDING: LazyLock<Mutex<Option<PendingDelete>>> = LazyLock::new(Default::default);
 static EVENTS: LazyLock<Mutex<Vec<CutEvent>>> = LazyLock::new(Default::default);
 static CTX: LazyLock<Mutex<Option<eframe::egui::Context>>> = LazyLock::new(Default::default);
 
@@ -18,22 +17,8 @@ pub struct CutEvent {
     pub doc_hash: u64,
 }
 
-struct Pending {
-    window_id: u64,
-    ranges: Vec<(Position<usize>, Position<usize>)>,
-    media: Vec<(usize, usize)>,
-    doc_hash: u64,
-    sequence: u32,
-}
-
 pub fn set_context(ctx: eframe::egui::Context) {
     *CTX.lock().unwrap() = Some(ctx);
-}
-
-pub fn doc_hash(html: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    html.hash(&mut hasher);
-    hasher.finish()
 }
 
 pub fn register(
@@ -42,38 +27,32 @@ pub fn register(
     media: Vec<(usize, usize)>,
     doc_hash: u64,
 ) {
-    if ranges.is_empty() && media.is_empty() {
-        return;
-    }
     if !crate::settings::delete_on_paste() {
         return;
     }
-    let sequence = crate::clipboard::written_sequence();
-    if sequence == 0 {
-        return;
-    }
-    *PENDING.lock().unwrap() = Some(Pending {
+    let source = Source {
         window_id,
-        ranges,
+        ranges: crate::document::ranges(&ranges),
         media,
         doc_hash,
-        sequence,
-    });
+    };
+    if let Some(pending) = PendingDelete::new(source, crate::clipboard::written_sequence()) {
+        *PENDING.lock().unwrap() = Some(pending);
+    }
 }
 
 pub fn consume_on_global_paste() {
     let Some(pending) = PENDING.lock().unwrap().take() else {
         return;
     };
-    let sequence = crate::clipboard::current_sequence();
-    if sequence == 0 || sequence != pending.sequence {
+    let Some(source) = pending.consume(crate::clipboard::current_sequence()) else {
         return;
-    }
+    };
     EVENTS.lock().unwrap().push(CutEvent {
-        window_id: pending.window_id,
-        ranges: pending.ranges,
-        media: pending.media,
-        doc_hash: pending.doc_hash,
+        window_id: source.window_id,
+        ranges: crate::document::editor_ranges(source.ranges),
+        media: source.media,
+        doc_hash: source.doc_hash,
     });
     if let Some(ctx) = CTX.lock().unwrap().as_ref() {
         ctx.request_repaint();
@@ -82,15 +61,4 @@ pub fn consume_on_global_paste() {
 
 pub fn take_events() -> Vec<CutEvent> {
     std::mem::take(&mut *EVENTS.lock().unwrap())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn doc_hash_changes_with_content() {
-        assert_eq!(doc_hash("<p>a</p>"), doc_hash("<p>a</p>"));
-        assert_ne!(doc_hash("<p>a</p>"), doc_hash("<p>b</p>"));
-    }
 }

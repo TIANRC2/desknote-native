@@ -1,13 +1,27 @@
 [package]
 name = "desknote-native"
+version.workspace = true
+edition.workspace = true
+
+[workspace]
+members = ["crates/desknote-core", "crates/desknote-macos"]
+default-members = [".", "crates/desknote-core"]
+resolver = "3"
+
+[workspace.package]
 version = "0.6.13"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+desknote-core = { path = "crates/desknote-core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+desknote-core.workspace = true
 egui_richedit = "0.18"
 rfd = { version = "0.18", default-features = false }
 memmap2 = "0.9"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+image.workspace = true
 base64 = "0.22"
 tray-icon = { version = "0.28", default-features = false }
 serde_json = "1"

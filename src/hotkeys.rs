@@ -12,32 +12,11 @@ mod imp;
 #[path = "platform/hotkeys_mac.rs"]
 mod imp;
 
-pub const DEFAULT_PASTE: &str = "Ctrl+Alt+Shift+V";
-pub const DEFAULT_OPEN: &str = "Ctrl+Alt+Shift+B";
-pub const DEFAULT_SHOW: &str = "Ctrl+Alt+Shift+N";
-
 #[derive(Clone, Copy, Debug)]
 pub enum HotkeyCommand {
     Paste,
     Open,
     Show,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Hotkeys {
-    pub paste: String,
-    pub open: String,
-    pub show: String,
-}
-
-impl Default for Hotkeys {
-    fn default() -> Self {
-        Self {
-            paste: DEFAULT_PASTE.to_string(),
-            open: DEFAULT_OPEN.to_string(),
-            show: DEFAULT_SHOW.to_string(),
-        }
-    }
 }
 
 /// Marker written into synthesized events so the paste detector ignores our own Cmd+V.
@@ -56,21 +35,12 @@ fn push(command: HotkeyCommand) {
     COMMANDS.lock().unwrap().push(command);
 }
 
+pub use desknote_core::settings::Hotkeys;
+#[cfg(all(test, windows))]
+use desknote_core::settings::{DEFAULT_PASTE, DEFAULT_SHOW};
+
 pub fn load() -> Hotkeys {
-    let map = settings::load();
-    let read = |key: &str, default: &str| {
-        map.get(key)
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(default)
-            .to_string()
-    };
-    Hotkeys {
-        paste: read("desknote.hotkey.paste", DEFAULT_PASTE),
-        open: read("desknote.hotkey.open", DEFAULT_OPEN),
-        show: read("desknote.hotkey.show", DEFAULT_SHOW),
-    }
+    desknote_core::settings::hotkeys(&settings::load())
 }
 
 pub fn validate(hotkeys: &Hotkeys) -> Result<(), String> {
