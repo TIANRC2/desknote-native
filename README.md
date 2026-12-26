@@ -92,6 +92,8 @@ Desknote Native 是 Desknote 的 Rust + egui 原生重写版：界面由 egui �
 
 ## 开发与构建
 
+macOS 原生重构有[独立的 AppKit 编辑实验入口与验证记录](docs/macos-refactor.md)。下方默认命令仍运行现有客户端。
+
 需要 Rust stable 工具链（edition 2024）。
 
 ```powershell
