@@ -1,48 +1,11 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-mod annotate;
-mod app;
-mod attachments;
-mod autoadd;
-mod clipboard;
-mod deletepaste;
-mod document;
-mod hud;
-mod native;
-mod instance;
-mod history;
-mod hotkeys;
-mod overview;
-mod panel;
-mod prompt;
-mod settings;
-mod shortcuts;
-mod theme;
-mod tray;
-mod ui;
-mod update;
+// Preserve the shipped desktop entry until native editing passes acceptance.
+#[cfg(any(windows, target_os = "macos"))]
+include!("desktop.rs");
 
-fn main() -> eframe::Result {
-    if matches!(instance::start(), instance::StartResult::Secondary) {
-        return Ok(());
-    }
-    let autostart = std::env::args().any(|arg| arg == "--autostart");
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([780.0, 645.0])
-        .with_min_inner_size([640.0, 480.0])
-        .with_title("Desknote Native")
-        .with_visible(false);
-    if let Some(icon) = app::window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Desknote Native",
-        options,
-        Box::new(move |cc| Ok(Box::new(app::NativeApp::new(cc, autostart)))),
-    )
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() -> std::process::ExitCode {
+    eprintln!("DeskNote requires macOS or Windows.");
+    std::process::ExitCode::FAILURE
 }

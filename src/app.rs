@@ -1247,7 +1247,7 @@ impl DesknoteApp {
         if is_current {
             for mark in [Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike] {
                 if self.editor.marked(&self.doc, mark) == Some(true) {
-                    marks.set(mark, true);
+                    marks.set(crate::document::core_mark(mark), true);
                 }
             }
             return marks;

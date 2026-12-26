@@ -420,12 +420,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "desknote-core"
+version = "0.6.13"
+dependencies = [
+ "base64",
+ "image",
+ "serde_json",
+]
+
+[[package]]
 name = "desknote-native"
 version = "0.6.13"
 dependencies = [
  "ab_glyph",
  "base64",
  "chrono",
+ "desknote-core",
  "eframe",
  "egui_richedit",
  "global-hotkey",
