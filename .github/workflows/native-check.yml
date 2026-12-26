@@ -1,0 +1,34 @@
+name: DeskNote native pre-switch checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The compatibility harness reads the actual v0.6.13 source and lock.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Isolated baseline and model tests
+        run: python -B scripts/check_native.py
+      - name: Build the current desktop entry
+        run: cargo build --locked --release -p desknote-native
+      - name: Build the independent AppKit editor
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
+        run: cargo build --locked --release -p desknote-macos --bin desknote-editor-lab

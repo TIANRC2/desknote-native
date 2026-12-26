@@ -1,83 +1,83 @@
-target	test	source	line	qa
-common	annotate::tests::rasterize_changes_pixels_and_encodes_png	src/annotate.rs	631	QA-18
-common	annotate::tests::text_annotation_rasterizes_red_pixels	src/annotate.rs	647	QA-18
-common	annotate::tests::eraser_splits_freehand_and_removes_shapes_and_text	src/annotate.rs	664	QA-17
-common	app::tests::empty_paragraph_drag_starts_marquee_instead_of_selecting_following_text	src/app.rs	7289	QA-04
-common	app::tests::latest_target_prefers_last_active_and_falls_back_to_newest	src/app.rs	7334	QA-06,QA-29
-common	app::tests::quit_order_starts_from_active_window_and_ends_with_root	src/app.rs	7345	QA-14
-common	app::tests::next_untitled_numbers_duplicates_like_windows	src/app.rs	7359	QA-06
-common	app::tests::blank_clean_only_for_untouched_untitled_notes	src/app.rs	7369	QA-06,QA-19
-common	app::tests::title_rename_rejects_invalid_chars_and_untitled_stays_clean	src/app.rs	7389	QA-07
-common	app::tests::overriding_scroll_target_keeps_viewport_position	src/app.rs	7405	QA-10,QA-11
-common	app::tests::preedit_atoms_split_active_range	src/app.rs	7440	QA-03
-common	app::tests::preedit_atoms_without_active_range_stay_one_run	src/app.rs	7452	QA-03
-common	app::tests::image_multi_selection_supports_ctrl_toggle_and_shift_range	src/app.rs	7461	QA-04,QA-11
-common	app::tests::auto_add_moves_caret_after_added_content	src/app.rs	7487	QA-26
-common	app::tests::additive_marquee_keeps_previous_primary_as_extra_range	src/app.rs	7513	QA-04
-common	app::tests::hotkey_combo_supports_win_modifier	src/app.rs	7546	QA-32
-common	app::tests::marquee_selects_rows_inside_rect_only	src/app.rs	7561	QA-04,QA-11
-common	app::tests::blur_color_image_keeps_flat_color_and_smooths_edges	src/app.rs	7610	QA-16,QA-36
-common	attachments::tests::hash_matches_existing_cache_format	src/attachments.rs	860	QA-02
-common	attachments::tests::import_dedupes_and_thumbnail_loads	src/attachments.rs	871	QA-12
-common	attachments::tests::resolves_cached_and_linked_keys	src/attachments.rs	898	QA-02
-common	attachments::tests::sync_note_writes_reference_counts	src/attachments.rs	932	QA-15
-common	attachments::tests::link_file_registers_and_resolves_original_path	src/attachments.rs	965	QA-02,QA-12
-common	attachments::tests::streamed_import_reports_progress_and_commits_temp	src/attachments.rs	991	QA-12
-common	attachments::tests::incremental_hash_matches_one_shot	src/attachments.rs	1032	QA-02
-common	attachments::tests::migrate_cache_moves_hash_files_and_keeps_user_files	src/attachments.rs	1040	QA-33
-common	autoadd::tests::fingerprints_normalize_text	src/autoadd.rs	514	QA-27
-common	autoadd::tests::recopy_settles_old_entry_but_keeps_recent_one	src/autoadd.rs	520	QA-27
-common	clipboard::tests::temp_file_names_are_safe_and_unique	src/clipboard.rs	366	QA-22
-common	clipboard::tests::detects_plain_text_only_html	src/clipboard.rs	379	QA-22
-common	clipboard::tests::collects_images_and_files_from_html	src/clipboard.rs	388	QA-22
-common	deletepaste::tests::doc_hash_changes_with_content	src/deletepaste.rs	92	QA-28
-common	document::tests::round_trips_marks_and_media	src/document.rs	1523	QA-01
-common	document::tests::normalizes_legacy_image_src	src/document.rs	1543	QA-01
-common	document::tests::edits_split_join_and_format	src/document.rs	1549	QA-11
-common	document::tests::copy_paste_keeps_marks_across_paragraphs	src/document.rs	1588	QA-01,QA-11
-common	document::tests::inserts_media_replacing_selection	src/document.rs	1603	QA-04
-common	document::tests::auto_added_cells_follow_append_and_remove_rules	src/document.rs	1624	QA-26,QA-27
-common	document::tests::inserts_html_and_reads_selected_text	src/document.rs	1658	QA-01,QA-11
-common	document::tests::deleted_media_removed	src/document.rs	1677	QA-04
-common	document::tests::find_matches_is_case_insensitive_across_paragraphs	src/document.rs	1694	QA-10
-common	document::tests::selection_info_counts_text_images_and_files	src/document.rs	1709	QA-05
-common	document::tests::multi_selection_content_and_counts_merge_ranges_and_media	src/document.rs	1722	QA-04
-common	document::tests::delete_multi_removes_ranges_and_media_with_single_undo	src/document.rs	1758	QA-04
-common	document::tests::ranges_merge_and_exclude_overlap	src/document.rs	1776	QA-04
-common	document::tests::replace_image_src_is_undoable	src/document.rs	1799	QA-18
-common	document::tests::pending_placeholder_backfills_and_removes	src/document.rs	1808	QA-03,QA-14
-common	history::tests::build_steps_splits_media_and_text	src/history.rs	381	QA-23
-common	history::tests::build_steps_uses_document_order_segments	src/history.rs	405	QA-23
-common	history::tests::own_sequence_requires_nonzero_match	src/history.rs	445	QA-22,QA-26
-common	history::tests::media_only_detects_pure_media_copy	src/history.rs	452	QA-22
-common	history::tests::media_segment_adds_separate_newline_step_before_next_block	src/history.rs	479	QA-23
-common	overview::tests::preview_text_flattens_marks_and_media	src/overview.rs	1297	QA-19
-common	overview::tests::scan_notes_finds_html_only	src/overview.rs	1303	QA-19
-common	overview::tests::scan_notes_remembers_first_image	src/overview.rs	1319	QA-19
-common	overview::tests::format_time_is_local_datetime	src/overview.rs	1340	QA-19
-common	overview::tests::format_when_is_relative	src/overview.rs	1347	QA-19
-common	overview::tests::marquee_can_start_below_card_grid	src/overview.rs	1354	QA-20
-common	panel::tests::anchored_matches_original_rules	src/panel.rs	508	QA-25
-macos	autoadd::imp::tests::decodes_png_into_rgb	src/platform/autoadd_mac.rs	151	QA-26
-windows	autoadd::imp::tests::dib_decodes_and_png_round_trips	src/platform/autoadd_win.rs	319	QA-26
-windows	autoadd::imp::tests::dropfiles_yields_paths	src/platform/autoadd_win.rs	333	QA-26
-macos	clipboard::imp::tests::file_url_string_escapes_spaces	src/platform/clipboard_mac.rs	166	QA-22
-windows	clipboard::imp::tests::html_payload_offsets_are_correct	src/platform/clipboard_win.rs	221	QA-22
-windows	clipboard::imp::tests::dropfiles_marks_wide_and_terminates_paths	src/platform/clipboard_win.rs	240	QA-22
-macos	hotkeys::imp::tests::parses_default_hotkeys_as_command_on_macos	src/platform/hotkeys_mac.rs	184	QA-32
-windows	hotkeys::imp::tests::parses_default_hotkeys	src/platform/hotkeys_win.rs	231	QA-32
-macos	settings::imp::tests::launch_agent_plist_has_args_and_escapes	src/platform/settings_mac.rs	146	QA-30
-macos	settings::imp::tests::bundle_executable_launches_via_open	src/platform/settings_mac.rs	154	QA-30
-macos	update::imp::tests::finds_app_bundle_ancestor	src/platform/update_mac.rs	174	QA-35,QA-39
-macos	update::imp::tests::explains_read_only_update_dir	src/platform/update_mac.rs	184	QA-35
-macos	update::imp::tests::parses_content_length_from_final_response_headers	src/platform/update_mac.rs	193	QA-35
-windows	update::imp::tests::splits_https_urls	src/platform/update_win.rs	311	QA-35
-common	settings::tests::set_preserves_other_keys_and_clears_empty	src/settings.rs	168	QA-02,QA-31
-common	shortcuts::tests::parses_and_orders_defaults	src/shortcuts.rs	264	QA-32
-common	theme::tests::parses_theme_mode_with_system_default	src/theme.rs	149	QA-31,QA-36
-common	ui::tests::outside_right_click_reopens_at_pointer	src/ui.rs	1288	QA-11
-common	ui::tests::outside_left_click_dismisses	src/ui.rs	1296	QA-11
-common	update::tests::version_comparison_handles_numeric_segments	src/update.rs	502	QA-35
-common	update::tests::parsed_manifest_picks_platform_entry_and_validates_https	src/update.rs	514	QA-35
-common	update::tests::configured_public_key_decodes	src/update.rs	535	QA-35
-common	update::tests::rejects_tampered_artifact_and_version_mismatch	src/update.rs	541	QA-35
+target	test	source	line	qa	current_source
+common	annotate::tests::rasterize_changes_pixels_and_encodes_png	src/annotate.rs	631	QA-18	crates/desknote-core/src/annotate.rs
+common	annotate::tests::text_annotation_rasterizes_red_pixels	src/annotate.rs	647	QA-18	src/annotate.rs
+common	annotate::tests::eraser_splits_freehand_and_removes_shapes_and_text	src/annotate.rs	664	QA-17	crates/desknote-core/src/annotate.rs
+common	app::tests::empty_paragraph_drag_starts_marquee_instead_of_selecting_following_text	src/app.rs	7289	QA-04	src/app.rs
+common	app::tests::latest_target_prefers_last_active_and_falls_back_to_newest	src/app.rs	7334	QA-06,QA-29	src/app.rs
+common	app::tests::quit_order_starts_from_active_window_and_ends_with_root	src/app.rs	7345	QA-14	src/app.rs
+common	app::tests::next_untitled_numbers_duplicates_like_windows	src/app.rs	7359	QA-06	src/app.rs
+common	app::tests::blank_clean_only_for_untouched_untitled_notes	src/app.rs	7369	QA-06,QA-19	src/app.rs
+common	app::tests::title_rename_rejects_invalid_chars_and_untitled_stays_clean	src/app.rs	7389	QA-07	src/app.rs
+common	app::tests::overriding_scroll_target_keeps_viewport_position	src/app.rs	7405	QA-10,QA-11	src/app.rs
+common	app::tests::preedit_atoms_split_active_range	src/app.rs	7440	QA-03	src/app.rs
+common	app::tests::preedit_atoms_without_active_range_stay_one_run	src/app.rs	7452	QA-03	src/app.rs
+common	app::tests::image_multi_selection_supports_ctrl_toggle_and_shift_range	src/app.rs	7461	QA-04,QA-11	src/app.rs
+common	app::tests::auto_add_moves_caret_after_added_content	src/app.rs	7487	QA-26	src/app.rs
+common	app::tests::additive_marquee_keeps_previous_primary_as_extra_range	src/app.rs	7513	QA-04	src/app.rs
+common	app::tests::hotkey_combo_supports_win_modifier	src/app.rs	7546	QA-32	src/app.rs
+common	app::tests::marquee_selects_rows_inside_rect_only	src/app.rs	7561	QA-04,QA-11	src/app.rs
+common	app::tests::blur_color_image_keeps_flat_color_and_smooths_edges	src/app.rs	7610	QA-16,QA-36	src/app.rs
+common	attachments::tests::hash_matches_existing_cache_format	src/attachments.rs	860	QA-02	crates/desknote-core/src/attachments.rs
+common	attachments::tests::import_dedupes_and_thumbnail_loads	src/attachments.rs	871	QA-12	crates/desknote-core/src/attachments.rs
+common	attachments::tests::resolves_cached_and_linked_keys	src/attachments.rs	898	QA-02	crates/desknote-core/src/attachments.rs
+common	attachments::tests::sync_note_writes_reference_counts	src/attachments.rs	932	QA-15	crates/desknote-core/src/attachments.rs
+common	attachments::tests::link_file_registers_and_resolves_original_path	src/attachments.rs	965	QA-02,QA-12	crates/desknote-core/src/attachments.rs
+common	attachments::tests::streamed_import_reports_progress_and_commits_temp	src/attachments.rs	991	QA-12	crates/desknote-core/src/attachments.rs
+common	attachments::tests::incremental_hash_matches_one_shot	src/attachments.rs	1032	QA-02	crates/desknote-core/src/attachments.rs
+common	attachments::tests::migrate_cache_moves_hash_files_and_keeps_user_files	src/attachments.rs	1040	QA-33	crates/desknote-core/src/attachments.rs
+common	autoadd::tests::fingerprints_normalize_text	src/autoadd.rs	514	QA-27	src/autoadd.rs
+common	autoadd::tests::recopy_settles_old_entry_but_keeps_recent_one	src/autoadd.rs	520	QA-27	src/autoadd.rs
+common	clipboard::tests::temp_file_names_are_safe_and_unique	src/clipboard.rs	366	QA-22	src/clipboard.rs
+common	clipboard::tests::detects_plain_text_only_html	src/clipboard.rs	379	QA-22	src/clipboard.rs
+common	clipboard::tests::collects_images_and_files_from_html	src/clipboard.rs	388	QA-22	src/clipboard.rs
+common	deletepaste::tests::doc_hash_changes_with_content	src/deletepaste.rs	92	QA-28	crates/desknote-core/src/deletepaste.rs
+common	document::tests::round_trips_marks_and_media	src/document.rs	1523	QA-01	crates/desknote-core/src/document.rs
+common	document::tests::normalizes_legacy_image_src	src/document.rs	1543	QA-01	crates/desknote-core/src/document.rs
+common	document::tests::edits_split_join_and_format	src/document.rs	1549	QA-11	crates/desknote-core/src/document.rs
+common	document::tests::copy_paste_keeps_marks_across_paragraphs	src/document.rs	1588	QA-01,QA-11	crates/desknote-core/src/document.rs
+common	document::tests::inserts_media_replacing_selection	src/document.rs	1603	QA-04	crates/desknote-core/src/document.rs
+common	document::tests::auto_added_cells_follow_append_and_remove_rules	src/document.rs	1624	QA-26,QA-27	crates/desknote-core/src/document.rs
+common	document::tests::inserts_html_and_reads_selected_text	src/document.rs	1658	QA-01,QA-11	crates/desknote-core/src/document.rs
+common	document::tests::deleted_media_removed	src/document.rs	1677	QA-04	crates/desknote-core/src/document.rs
+common	document::tests::find_matches_is_case_insensitive_across_paragraphs	src/document.rs	1694	QA-10	crates/desknote-core/src/document.rs
+common	document::tests::selection_info_counts_text_images_and_files	src/document.rs	1709	QA-05	crates/desknote-core/src/document.rs
+common	document::tests::multi_selection_content_and_counts_merge_ranges_and_media	src/document.rs	1722	QA-04	crates/desknote-core/src/document.rs
+common	document::tests::delete_multi_removes_ranges_and_media_with_single_undo	src/document.rs	1758	QA-04	crates/desknote-core/src/document.rs
+common	document::tests::ranges_merge_and_exclude_overlap	src/document.rs	1776	QA-04	crates/desknote-core/src/document.rs
+common	document::tests::replace_image_src_is_undoable	src/document.rs	1799	QA-18	crates/desknote-core/src/document.rs
+common	document::tests::pending_placeholder_backfills_and_removes	src/document.rs	1808	QA-03,QA-14	crates/desknote-core/src/document.rs
+common	history::tests::build_steps_splits_media_and_text	src/history.rs	381	QA-23	crates/desknote-core/src/history.rs
+common	history::tests::build_steps_uses_document_order_segments	src/history.rs	405	QA-23	crates/desknote-core/src/history.rs
+common	history::tests::own_sequence_requires_nonzero_match	src/history.rs	445	QA-22,QA-26	crates/desknote-core/src/history.rs
+common	history::tests::media_only_detects_pure_media_copy	src/history.rs	452	QA-22	crates/desknote-core/src/history.rs
+common	history::tests::media_segment_adds_separate_newline_step_before_next_block	src/history.rs	479	QA-23	crates/desknote-core/src/history.rs
+common	overview::tests::preview_text_flattens_marks_and_media	src/overview.rs	1297	QA-19	src/overview.rs
+common	overview::tests::scan_notes_finds_html_only	src/overview.rs	1303	QA-19	src/overview.rs
+common	overview::tests::scan_notes_remembers_first_image	src/overview.rs	1319	QA-19	src/overview.rs
+common	overview::tests::format_time_is_local_datetime	src/overview.rs	1340	QA-19	src/overview.rs
+common	overview::tests::format_when_is_relative	src/overview.rs	1347	QA-19	src/overview.rs
+common	overview::tests::marquee_can_start_below_card_grid	src/overview.rs	1354	QA-20	src/overview.rs
+common	panel::tests::anchored_matches_original_rules	src/panel.rs	508	QA-25	src/panel.rs
+macos	autoadd::imp::tests::decodes_png_into_rgb	src/platform/autoadd_mac.rs	151	QA-26	src/platform/autoadd_mac.rs
+windows	autoadd::imp::tests::dib_decodes_and_png_round_trips	src/platform/autoadd_win.rs	319	QA-26	src/platform/autoadd_win.rs
+windows	autoadd::imp::tests::dropfiles_yields_paths	src/platform/autoadd_win.rs	333	QA-26	src/platform/autoadd_win.rs
+macos	clipboard::imp::tests::file_url_string_escapes_spaces	src/platform/clipboard_mac.rs	166	QA-22	src/platform/clipboard_mac.rs
+windows	clipboard::imp::tests::html_payload_offsets_are_correct	src/platform/clipboard_win.rs	221	QA-22	src/platform/clipboard_win.rs
+windows	clipboard::imp::tests::dropfiles_marks_wide_and_terminates_paths	src/platform/clipboard_win.rs	240	QA-22	src/platform/clipboard_win.rs
+macos	hotkeys::imp::tests::parses_default_hotkeys_as_command_on_macos	src/platform/hotkeys_mac.rs	184	QA-32	src/platform/hotkeys_mac.rs
+windows	hotkeys::imp::tests::parses_default_hotkeys	src/platform/hotkeys_win.rs	231	QA-32	src/platform/hotkeys_win.rs
+macos	settings::imp::tests::launch_agent_plist_has_args_and_escapes	src/platform/settings_mac.rs	146	QA-30	src/platform/settings_mac.rs
+macos	settings::imp::tests::bundle_executable_launches_via_open	src/platform/settings_mac.rs	154	QA-30	src/platform/settings_mac.rs
+macos	update::imp::tests::finds_app_bundle_ancestor	src/platform/update_mac.rs	174	QA-35,QA-39	src/platform/update_mac.rs
+macos	update::imp::tests::explains_read_only_update_dir	src/platform/update_mac.rs	184	QA-35	src/platform/update_mac.rs
+macos	update::imp::tests::parses_content_length_from_final_response_headers	src/platform/update_mac.rs	193	QA-35	src/platform/update_mac.rs
+windows	update::imp::tests::splits_https_urls	src/platform/update_win.rs	311	QA-35	src/platform/update_win.rs
+common	settings::tests::set_preserves_other_keys_and_clears_empty	src/settings.rs	168	QA-02,QA-31	crates/desknote-core/src/settings.rs
+common	shortcuts::tests::parses_and_orders_defaults	src/shortcuts.rs	264	QA-32	src/shortcuts.rs
+common	theme::tests::parses_theme_mode_with_system_default	src/theme.rs	149	QA-31,QA-36	src/theme.rs
+common	ui::tests::outside_right_click_reopens_at_pointer	src/ui.rs	1288	QA-11	src/ui.rs
+common	ui::tests::outside_left_click_dismisses	src/ui.rs	1296	QA-11	src/ui.rs
+common	update::tests::version_comparison_handles_numeric_segments	src/update.rs	502	QA-35	crates/desknote-core/src/version.rs
+common	update::tests::parsed_manifest_picks_platform_entry_and_validates_https	src/update.rs	514	QA-35	src/update.rs
+common	update::tests::configured_public_key_decodes	src/update.rs	535	QA-35	src/update.rs
+common	update::tests::rejects_tampered_artifact_and_version_mismatch	src/update.rs	541	QA-35	src/update.rs
