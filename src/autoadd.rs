@@ -307,6 +307,25 @@ fn take_new_content() -> Option<(Content, u32)> {
     Some((content, current))
 }
 
+/// 便笺端撤回某个自动条目后调用：丢弃对应记录，
+/// 并让该内容短时间内不会因为仍在剪贴板而被重新自动添加。
+pub fn forget(id: u64) {
+    let record = {
+        let mut records = RECORDS.lock().unwrap();
+        let Some(index) = records.iter().position(|record| record.id == id) else {
+            return;
+        };
+        records.remove(index)
+    };
+    *JUST_CONSUMED.lock().unwrap() = Some((record.hash, Instant::now()));
+    let mut last = LAST_CONTENT.lock().unwrap();
+    if last.as_ref().is_some_and(|(target, hash)| {
+        *target == record.target && *hash == record.hash
+    }) {
+        *last = None;
+    }
+}
+
 pub fn consume_on_paste() {
     if !RECORDS.lock().unwrap().iter().any(|record| record.active) {
         return;
@@ -548,5 +567,18 @@ mod tests {
         assert_eq!(records[0].sequence, 4);
         drop(records);
         RECORDS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn forget_drops_record_and_blocks_readd() {
+        remember(42, 7, 1, 1);
+        *LAST_CONTENT.lock().unwrap() = Some((1, 7));
+        forget(42);
+        let records = RECORDS.lock().unwrap();
+        assert!(!records.iter().any(|record| record.id == 42));
+        drop(records);
+        assert!(LAST_CONTENT.lock().unwrap().is_none());
+        assert!(just_consumed(7));
+        forget(43);
     }
 }

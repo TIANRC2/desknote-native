@@ -20,6 +20,7 @@ use super::*;
 const PASTE_ID: i32 = 0x0D5D;
 const OPEN_ID: i32 = 0x0D5E;
 const SHOW_ID: i32 = 0x0D5F;
+const UNDO_AUTO_ID: i32 = 0x0D60;
 
 pub fn valid(value: &str) -> bool {
     parse_hotkey(value).is_some()
@@ -39,12 +40,14 @@ pub fn start(ctx: eframe::egui::Context) {
                 let _ = UnregisterHotKey(None, PASTE_ID);
                 let _ = UnregisterHotKey(None, OPEN_ID);
                 let _ = UnregisterHotKey(None, SHOW_ID);
+                let _ = UnregisterHotKey(None, UNDO_AUTO_ID);
                 registered = None;
                 if let Some(wanted) = &desired {
                     let entries = [
                         (PASTE_ID, wanted.paste.as_str(), "粘贴"),
                         (OPEN_ID, wanted.open.as_str(), "打开剪贴栏"),
                         (SHOW_ID, wanted.show.as_str(), "显示便笺"),
+                        (UNDO_AUTO_ID, wanted.undo_auto.as_str(), "撤回自动添加"),
                     ];
                     // Keep labels aligned with the original Tauri messages.
                     for (id, value, label) in entries {
@@ -73,6 +76,7 @@ pub fn start(ctx: eframe::egui::Context) {
                     PASTE_ID => Some(HotkeyCommand::Paste),
                     OPEN_ID => Some(HotkeyCommand::Open),
                     SHOW_ID => Some(HotkeyCommand::Show),
+                    UNDO_AUTO_ID => Some(HotkeyCommand::UndoAuto),
                     _ => None,
                 };
                 if let Some(command) = command {

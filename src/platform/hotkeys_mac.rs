@@ -68,6 +68,7 @@ pub fn start(ctx: eframe::egui::Context) {
                         (HotkeyCommand::Paste, wanted.paste.as_str(), "粘贴"),
                         (HotkeyCommand::Open, wanted.open.as_str(), "打开剪贴栏"),
                         (HotkeyCommand::Show, wanted.show.as_str(), "显示便笺"),
+                        (HotkeyCommand::UndoAuto, wanted.undo_auto.as_str(), "撤回自动添加"),
                     ];
                     for (command, value, label) in entries {
                         match parse_hotkey(value) {

@@ -15,12 +15,14 @@ mod imp;
 pub const DEFAULT_PASTE: &str = "Ctrl+Alt+Shift+V";
 pub const DEFAULT_OPEN: &str = "Ctrl+Alt+Shift+B";
 pub const DEFAULT_SHOW: &str = "Ctrl+Alt+Shift+N";
+pub const DEFAULT_UNDO_AUTO: &str = "Ctrl+Alt+Shift+Z";
 
 #[derive(Clone, Copy, Debug)]
 pub enum HotkeyCommand {
     Paste,
     Open,
     Show,
+    UndoAuto,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +30,7 @@ pub struct Hotkeys {
     pub paste: String,
     pub open: String,
     pub show: String,
+    pub undo_auto: String,
 }
 
 impl Default for Hotkeys {
@@ -36,6 +39,7 @@ impl Default for Hotkeys {
             paste: DEFAULT_PASTE.to_string(),
             open: DEFAULT_OPEN.to_string(),
             show: DEFAULT_SHOW.to_string(),
+            undo_auto: DEFAULT_UNDO_AUTO.to_string(),
         }
     }
 }
@@ -70,11 +74,17 @@ pub fn load() -> Hotkeys {
         paste: read("desknote.hotkey.paste", DEFAULT_PASTE),
         open: read("desknote.hotkey.open", DEFAULT_OPEN),
         show: read("desknote.hotkey.show", DEFAULT_SHOW),
+        undo_auto: read("desknote.hotkey.undoAuto", DEFAULT_UNDO_AUTO),
     }
 }
 
 pub fn validate(hotkeys: &Hotkeys) -> Result<(), String> {
-    let values = [&hotkeys.paste, &hotkeys.open, &hotkeys.show];
+    let values = [
+        &hotkeys.paste,
+        &hotkeys.open,
+        &hotkeys.show,
+        &hotkeys.undo_auto,
+    ];
     for value in values {
         if !imp::valid(value) {
             return Err(format!("无法识别快捷键：{value}"));

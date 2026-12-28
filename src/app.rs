@@ -612,7 +612,7 @@ impl DesknoteApp {
         self.instance_id
     }
 
-    pub fn apply_auto_add(&mut self, id: u64, content: crate::autoadd::AutoContent) {
+    pub fn apply_auto_add(&mut self, id: u64, content: crate::autoadd::AutoContent) -> bool {
         let placeholder_tokens: Vec<String> = match &content {
             crate::autoadd::AutoContent::Media(items) => items
                 .iter()
@@ -642,6 +642,7 @@ impl DesknoteApp {
             self.editor.select(Selection::caret(self.doc.end_position()));
             self.changed = true;
         }
+        added
     }
 
     fn has_pending(&self) -> bool {
@@ -794,11 +795,13 @@ impl DesknoteApp {
         }
     }
 
-    pub fn apply_auto_consume(&mut self, id: u64) {
-        if self.doc.remove_auto(id) {
+    pub fn apply_auto_consume(&mut self, id: u64) -> bool {
+        let removed = self.doc.remove_auto(id);
+        if removed {
             self.restore_after_doc_change();
             self.changed = true;
         }
+        removed
     }
 
     fn restore_after_doc_change(&mut self) {
@@ -3045,6 +3048,7 @@ impl DesknoteApp {
             self.settings_hotkeys.paste.clone(),
             self.settings_hotkeys.open.clone(),
             self.settings_hotkeys.show.clone(),
+            self.settings_hotkeys.undo_auto.clone(),
         ];
         let apps = crate::shortcuts::combos();
         let duplicate = match target {
@@ -3072,12 +3076,14 @@ impl DesknoteApp {
                 let key = match index {
                     0 => "desknote.hotkey.paste",
                     1 => "desknote.hotkey.open",
-                    _ => "desknote.hotkey.show",
+                    2 => "desknote.hotkey.show",
+                    _ => "desknote.hotkey.undoAuto",
                 };
                 match index {
                     0 => self.settings_hotkeys.paste = combo.clone(),
                     1 => self.settings_hotkeys.open = combo.clone(),
-                    _ => self.settings_hotkeys.show = combo.clone(),
+                    2 => self.settings_hotkeys.show = combo.clone(),
+                    _ => self.settings_hotkeys.undo_auto = combo.clone(),
                 }
                 match settings::set(key, Some(&combo)) {
                     Ok(()) => match crate::hotkeys::apply(self.settings_hotkeys.clone()) {
@@ -3785,11 +3791,17 @@ impl DesknoteApp {
         let mut start_recording: Option<HotkeyTarget> = None;
         let mut clicked_row = false;
         let recording = self.recording_hotkey;
-        let global_labels = ["粘贴到光标处", "打开剪贴栏", "打开便笺窗口"];
+        let global_labels = [
+            "粘贴到光标处",
+            "打开剪贴栏",
+            "打开便笺窗口",
+            "撤回自动添加内容",
+        ];
         let global_values = [
             self.settings_hotkeys.paste.clone(),
             self.settings_hotkeys.open.clone(),
             self.settings_hotkeys.show.clone(),
+            self.settings_hotkeys.undo_auto.clone(),
         ];
         let app_combos = crate::shortcuts::combos();
         let frame = egui::Frame::new()
@@ -5389,6 +5401,8 @@ pub struct NativeApp {
     panel: crate::panel::ClipboardPanel,
     last_foreign: Option<(isize, u32)>,
     last_active: Option<u64>,
+    last_auto_add: Option<u64>,
+    auto_undo_used: bool,
     hide_on_start: bool,
     icon: Option<egui::IconData>,
     quit_active: bool,
@@ -5441,6 +5455,8 @@ impl NativeApp {
             panel,
             last_foreign: None,
             last_active: None,
+            last_auto_add: None,
+            auto_undo_used: false,
             hide_on_start: autostart,
             icon,
             quit_active: false,
@@ -5762,6 +5778,34 @@ impl NativeApp {
                     }
                     ctx.request_repaint();
                 }
+                crate::hotkeys::HotkeyCommand::UndoAuto => {
+                    // 只绑定最近一次自动添加；没有新复制时连按不会再删更早的条目
+                    let removed = match self.last_auto_add {
+                        Some(id) if !self.auto_undo_used => {
+                            self.auto_undo_used = true;
+                            let removed = self.windows.iter_mut().any(|(_, _, window)| {
+                                let removed = window.apply_auto_consume(id);
+                                if removed {
+                                    // 删掉的自动段落可能让旧光标的段号越界，clamp 会保留段内偏移落到中间；
+                                    // 自动添加前光标在正文末尾，这里直接回到剩余正文尾部
+                                    window
+                                        .editor
+                                        .select(Selection::caret(window.doc.end_position()));
+                                }
+                                removed
+                            });
+                            crate::autoadd::forget(id);
+                            removed
+                        }
+                        _ => false,
+                    };
+                    crate::hud::status(if removed {
+                        "已清除自动添加内容"
+                    } else {
+                        "已清除"
+                    });
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -5809,14 +5853,16 @@ impl NativeApp {
                     id,
                     content,
                 } => {
-                    if let Some((_, _, window)) = self
+                    let index = self
                         .windows
-                        .iter_mut()
-                        .find(|(_, _, window)| window.instance_id() == target)
-                    {
-                        window.apply_auto_add(id, content);
-                    } else if let Some((_, _, root)) = self.windows.first_mut() {
-                        root.apply_auto_add(id, content);
+                        .iter()
+                        .position(|(_, _, window)| window.instance_id() == target)
+                        .or_else(|| (!self.windows.is_empty()).then_some(0));
+                    if let Some(index) = index {
+                        if self.windows[index].2.apply_auto_add(id, content) {
+                            self.last_auto_add = Some(id);
+                            self.auto_undo_used = false;
+                        }
                     }
                 }
                 crate::autoadd::AutoAddEvent::Consume { target, id } => {
