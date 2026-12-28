@@ -604,84 +604,147 @@ impl NoteDoc {
         Selection::caret(Position::new(0, 0))
     }
 
-    pub fn append_auto_text(&mut self, id: u64, text: &str) -> bool {
+    pub fn insert_auto_text(
+        &mut self,
+        id: u64,
+        text: &str,
+        at: &Position<usize>,
+    ) -> Option<Position<usize>> {
         if text.is_empty() {
-            return false;
+            return None;
         }
+        let len = self.paragraphs.get(at.paragraph)?.len();
+        if at.offset > len {
+            return None;
+        }
+        let lines: Vec<Paragraph> = text
+            .split('\n')
+            .map(|line| Paragraph {
+                cells: line
+                    .chars()
+                    .map(|ch| Cell::Text(ch, Marks::default(), Some(id)))
+                    .collect(),
+            })
+            .collect();
+        let empty = self.paragraphs[at.paragraph].cells.is_empty();
         self.snapshot();
-        let mut lines = text.split('\n').map(|line| Paragraph {
-            cells: line
-                .chars()
-                .map(|ch| Cell::Text(ch, Marks::default(), Some(id)))
-                .collect(),
-        });
-        let Some(first) = lines.next() else {
-            return false;
-        };
-        let empty_last = self
-            .paragraphs
-            .last()
-            .is_some_and(|paragraph| paragraph.cells.is_empty());
-        if empty_last {
+        if empty {
+            let mut lines = lines.into_iter();
+            let first = lines.next()?;
+            self.paragraphs[at.paragraph].cells = first.cells;
+            let rest: Vec<Paragraph> = lines.collect();
+            let rest_len = rest.len();
             self.paragraphs
-                .last_mut()
-                .unwrap()
-                .cells
-                .extend(first.cells);
-        } else {
-            self.paragraphs.push(first);
+                .splice(at.paragraph + 1..at.paragraph + 1, rest);
+            let end_paragraph = at.paragraph + rest_len;
+            let end_offset = self.paragraphs[end_paragraph].len();
+            return Some(Position::new(end_paragraph, end_offset));
         }
-        self.paragraphs.extend(lines);
-        true
+        let mut cells = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
+        let tail = cells.split_off(at.offset);
+        let line_count = lines.len();
+        let mut replacement = Vec::with_capacity(line_count + 2);
+        if !cells.is_empty() {
+            replacement.push(Paragraph { cells });
+        }
+        let first_line = replacement.len();
+        replacement.extend(lines);
+        if !tail.is_empty() {
+            replacement.push(Paragraph { cells: tail });
+        }
+        self.paragraphs
+            .splice(at.paragraph..=at.paragraph, replacement);
+        let end_paragraph = at.paragraph + first_line + line_count - 1;
+        let end_offset = self.paragraphs[end_paragraph].len();
+        Some(Position::new(end_paragraph, end_offset))
     }
 
-    pub fn append_auto_image(&mut self, id: u64, media: Media) -> bool {
-        self.snapshot();
-        let continue_row = self.paragraphs.last().is_some_and(|paragraph| {
-            paragraph.cells.is_empty()
-                || matches!(
-                    paragraph.cells.last(),
-                    Some(Cell::Media(Media::Image { .. }, _))
-                )
-        });
+    pub fn insert_auto_image(
+        &mut self,
+        id: u64,
+        media: Media,
+        at: &Position<usize>,
+    ) -> Option<Position<usize>> {
+        let len = self.paragraphs.get(at.paragraph)?.len();
+        if at.offset > len {
+            return None;
+        }
+        let paragraph = &self.paragraphs[at.paragraph];
+        let empty = paragraph.cells.is_empty();
+        let continue_row = at.offset == len
+            && matches!(
+                paragraph.cells.last(),
+                Some(Cell::Media(Media::Image { .. }, _))
+            );
         let cell = Cell::Media(media, Some(id));
-        if continue_row {
-            self.paragraphs.last_mut().unwrap().cells.push(cell);
-        } else {
-            self.paragraphs.push(Paragraph { cells: vec![cell] });
+        self.snapshot();
+        if empty || continue_row {
+            let paragraph = &mut self.paragraphs[at.paragraph];
+            paragraph.cells.push(cell);
+            return Some(Position::new(at.paragraph, paragraph.cells.len()));
         }
-        true
+        let mut cells = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
+        let tail = cells.split_off(at.offset);
+        let mut replacement = Vec::new();
+        if !cells.is_empty() {
+            replacement.push(Paragraph { cells });
+        }
+        let image_index = replacement.len();
+        replacement.push(Paragraph { cells: vec![cell] });
+        if !tail.is_empty() {
+            replacement.push(Paragraph { cells: tail });
+        }
+        self.paragraphs
+            .splice(at.paragraph..=at.paragraph, replacement);
+        Some(Position::new(at.paragraph + image_index, 1))
     }
 
-    pub fn append_auto_media(&mut self, id: u64, items: Vec<Media>) -> bool {
+    pub fn insert_auto_media(
+        &mut self,
+        id: u64,
+        items: Vec<Media>,
+        at: &Position<usize>,
+    ) -> Option<Position<usize>> {
         if items.is_empty() {
-            return false;
+            return None;
+        }
+        let len = self.paragraphs.get(at.paragraph)?.len();
+        if at.offset > len {
+            return None;
         }
         let cells: Vec<Cell> = items
             .into_iter()
             .map(|media| Cell::Media(media, Some(id)))
             .collect();
+        let count = cells.len();
         self.snapshot();
-        let empty_last = self
-            .paragraphs
-            .last()
-            .is_some_and(|paragraph| paragraph.cells.is_empty());
-        if empty_last {
-            self.paragraphs.last_mut().unwrap().cells.extend(cells);
-        } else {
-            self.paragraphs.push(Paragraph { cells });
+        if len == 0 {
+            self.paragraphs[at.paragraph].cells = cells;
+            return Some(Position::new(at.paragraph, count));
         }
-        true
+        let mut head = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
+        let tail = head.split_off(at.offset);
+        let mut replacement = Vec::new();
+        if !head.is_empty() {
+            replacement.push(Paragraph { cells: head });
+        }
+        let media_index = replacement.len();
+        replacement.push(Paragraph { cells });
+        if !tail.is_empty() {
+            replacement.push(Paragraph { cells: tail });
+        }
+        self.paragraphs
+            .splice(at.paragraph..=at.paragraph, replacement);
+        Some(Position::new(at.paragraph + media_index, count))
     }
 
-    pub fn remove_auto(&mut self, id: u64) -> bool {
-        let present = self
-            .paragraphs
-            .iter()
-            .any(|paragraph| paragraph.cells.iter().any(|cell| cell.auto_id() == Some(id)));
-        if !present {
-            return false;
-        }
+    pub fn remove_auto(&mut self, id: u64) -> Option<Position<usize>> {
+        let earliest = self.paragraphs.iter().enumerate().find_map(|(paragraph, para)| {
+            para.cells
+                .iter()
+                .position(|cell| cell.auto_id() == Some(id))
+                .map(|offset| Position::new(paragraph, offset))
+        })?;
         self.snapshot();
         let mut emptied = Vec::new();
         for paragraph in &mut self.paragraphs {
@@ -703,7 +766,7 @@ impl NoteDoc {
                 }
             }
         }
-        true
+        Some(earliest)
     }
 
     fn replace_cells(
@@ -1621,25 +1684,35 @@ mod tests {
     }
 
     #[test]
-    fn auto_added_cells_follow_append_and_remove_rules() {
+    fn auto_added_cells_insert_at_caret_and_remove_rules() {
         let mut doc = NoteDoc::empty();
-        assert!(doc.append_auto_text(7, "第一行\n第二行"));
+        let pos = doc.insert_auto_text(7, "第一行\n第二行", &Position::new(0, 0)).unwrap();
         assert_eq!(doc.to_html(), "<p>第一行</p><p>第二行</p>");
-        assert!(doc.append_auto_text(8, "下一条"));
+        assert_eq!(pos, Position::new(1, 3));
+        let pos = doc.insert_auto_text(8, "下一条", &pos).unwrap();
         assert_eq!(
             doc.to_html(),
             "<p>第一行</p><p>第二行</p><p>下一条</p>"
         );
-        assert!(doc.remove_auto(7));
+        assert_eq!(pos, Position::new(2, 3));
+        assert_eq!(doc.remove_auto(7), Some(Position::new(0, 0)));
         assert_eq!(doc.to_html(), "<p>下一条</p>");
+
+        let mut doc = NoteDoc::from_html("<p>旧内容</p>");
+        let pos = doc.insert_auto_text(1, "新内容", &Position::new(0, 1)).unwrap();
+        assert_eq!(doc.to_html(), "<p>旧</p><p>新内容</p><p>内容</p>");
+        assert_eq!(pos, Position::new(1, 3));
+        assert_eq!(doc.remove_auto(1), Some(Position::new(1, 0)));
+        assert_eq!(doc.to_html(), "<p>旧</p><p>内容</p>");
 
         let mut doc = NoteDoc::empty();
         let image = Media::Image {
             src: "attachment://0123456789abcdef".to_string(),
             alt: String::new(),
         };
-        assert!(doc.append_auto_image(1, image.clone()));
-        assert!(doc.append_auto_image(1, image));
+        let pos = doc.insert_auto_image(1, image.clone(), &Position::new(0, 0)).unwrap();
+        let pos = doc.insert_auto_image(1, image.clone(), &pos).unwrap();
+        assert_eq!(pos, Position::new(0, 2));
         assert_eq!(
             doc.to_html(),
             "<p><img src=\"attachment://0123456789abcdef\"><img src=\"attachment://0123456789abcdef\"></p>"
@@ -1650,8 +1723,16 @@ mod tests {
             doc.html(&frag).as_deref(),
             Some("<p><img src=\"attachment://0123456789abcdef\"><img src=\"attachment://0123456789abcdef\"></p>")
         );
-        assert!(doc.remove_auto(1));
+        assert_eq!(doc.remove_auto(1), Some(Position::new(0, 0)));
         assert_eq!(doc.to_html(), "<p></p>");
+
+        let mut doc = NoteDoc::from_html("<p>旧内容</p>");
+        let pos = doc.insert_auto_image(1, image, &Position::new(0, 3)).unwrap();
+        assert_eq!(
+            doc.to_html(),
+            "<p>旧内容</p><p><img src=\"attachment://0123456789abcdef\"></p>"
+        );
+        assert_eq!(pos, Position::new(1, 1));
     }
 
     #[test]
@@ -1821,15 +1902,18 @@ mod tests {
         let mut auto = NoteDoc::from_html(
             "<p><span class=\"note-file\" data-file=\"pending/9/0\" data-name=\"b.txt\">b.txt</span></p>",
         );
-        assert!(auto.append_auto_media(
-            9,
-            vec![Media::File {
-                file: "pending/9/1".to_string(),
-                name: "c.txt".to_string(),
-                mime: "text/plain".to_string(),
-                size: 1,
-            }],
-        ));
+        assert!(auto
+            .insert_auto_media(
+                9,
+                vec![Media::File {
+                    file: "pending/9/1".to_string(),
+                    name: "c.txt".to_string(),
+                    mime: "text/plain".to_string(),
+                    size: 1,
+                }],
+                &Position::new(0, 1),
+            )
+            .is_some());
         assert!(auto.complete_media_token("pending/9/1", None));
         assert!(!auto.to_html().contains("pending/9/1"));
         assert!(auto.to_html().contains("pending/9/0"));

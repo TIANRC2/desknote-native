@@ -623,26 +623,35 @@ impl DesknoteApp {
                 .collect(),
             _ => Vec::new(),
         };
+        // 自动内容用后即移除，所以只插在光标处（选区终点），不覆盖已有选区
+        let at = self.editor.selection().map_or_else(
+            || self.doc.end_position(),
+            |selection| self.doc.clamp(&selection.focus),
+        );
         let added = match content {
-            crate::autoadd::AutoContent::Text(text) => self.doc.append_auto_text(id, &text),
-            crate::autoadd::AutoContent::Image(src) => self.doc.append_auto_image(
+            crate::autoadd::AutoContent::Text(text) => self.doc.insert_auto_text(id, &text, &at),
+            crate::autoadd::AutoContent::Image(src) => self.doc.insert_auto_image(
                 id,
                 Media::Image {
                     src,
                     alt: String::new(),
                 },
+                &at,
             ),
-            crate::autoadd::AutoContent::Media(items) => self.doc.append_auto_media(id, items),
+            crate::autoadd::AutoContent::Media(items) => {
+                self.doc.insert_auto_media(id, items, &at)
+            }
         };
-        if added {
+        if let Some(position) = added {
             for token in placeholder_tokens {
                 self.pending.insert(token, 0.0);
             }
             self.restore_after_doc_change();
-            self.editor.select(Selection::caret(self.doc.end_position()));
+            self.editor.select(Selection::caret(position));
             self.changed = true;
+            return true;
         }
-        added
+        false
     }
 
     fn has_pending(&self) -> bool {
@@ -795,13 +804,11 @@ impl DesknoteApp {
         }
     }
 
-    pub fn apply_auto_consume(&mut self, id: u64) -> bool {
-        let removed = self.doc.remove_auto(id);
-        if removed {
-            self.restore_after_doc_change();
-            self.changed = true;
-        }
-        removed
+    pub fn apply_auto_consume(&mut self, id: u64) -> Option<Position<usize>> {
+        let removed = self.doc.remove_auto(id)?;
+        self.restore_after_doc_change();
+        self.changed = true;
+        Some(removed)
     }
 
     fn restore_after_doc_change(&mut self) {
@@ -5784,15 +5791,13 @@ impl NativeApp {
                         Some(id) if !self.auto_undo_used => {
                             self.auto_undo_used = true;
                             let removed = self.windows.iter_mut().any(|(_, _, window)| {
-                                let removed = window.apply_auto_consume(id);
-                                if removed {
-                                    // 删掉的自动段落可能让旧光标的段号越界，clamp 会保留段内偏移落到中间；
-                                    // 自动添加前光标在正文末尾，这里直接回到剩余正文尾部
-                                    window
-                                        .editor
-                                        .select(Selection::caret(window.doc.end_position()));
-                                }
-                                removed
+                                let Some(position) = window.apply_auto_consume(id) else {
+                                    return false;
+                                };
+                                window
+                                    .editor
+                                    .select(Selection::caret(window.doc.clamp(&position)));
+                                true
                             });
                             crate::autoadd::forget(id);
                             removed
@@ -5871,7 +5876,7 @@ impl NativeApp {
                         .iter_mut()
                         .find(|(_, _, window)| window.instance_id() == target)
                     {
-                        window.apply_auto_consume(id);
+                        let _ = window.apply_auto_consume(id);
                     }
                 }
             }
@@ -7648,28 +7653,49 @@ mod tests {
     }
 
     #[test]
-    fn auto_add_moves_caret_after_added_content() {
+    fn auto_add_inserts_at_caret_and_moves_caret_after_content() {
         let ctx = egui::Context::default();
         let mut app = DesknoteApp::new_window(&ctx, None, false);
         app.doc = NoteDoc::from_html("<p>旧内容</p>");
         app.editor.select(Selection::caret(Position::new(0, 1)));
-        app.apply_auto_add(
+        assert!(app.apply_auto_add(
             1,
             crate::autoadd::AutoContent::Text("新内容".to_string()),
-        );
+        ));
         assert_eq!(
             app.editor.selection().map(|sel| sel.focus.clone()),
             Some(Position::new(1, 3))
         );
-        app.apply_auto_add(
+        assert_eq!(app.doc.to_html(), "<p>旧</p><p>新内容</p><p>内容</p>");
+        assert!(app.apply_auto_add(
             2,
             crate::autoadd::AutoContent::Image(
                 "attachment://0123456789abcdef".to_string(),
             ),
-        );
+        ));
         assert_eq!(
             app.editor.selection().map(|sel| sel.focus.clone()),
             Some(Position::new(2, 1))
+        );
+        assert_eq!(
+            app.doc.to_html(),
+            "<p>旧</p><p>新内容</p><p><img src=\"attachment://0123456789abcdef\"></p><p>内容</p>"
+        );
+
+        // 有选区时插入到光标（focus）处，不删除选区里用户原有内容
+        app.doc = NoteDoc::from_html("<p>旧内容</p>");
+        app.editor.select(Selection {
+            anchor: Position::new(0, 0),
+            focus: Position::new(0, 1),
+        });
+        assert!(app.apply_auto_add(
+            3,
+            crate::autoadd::AutoContent::Text("新".to_string()),
+        ));
+        assert_eq!(app.doc.to_html(), "<p>旧</p><p>新</p><p>内容</p>");
+        assert_eq!(
+            app.editor.selection().map(|sel| sel.focus.clone()),
+            Some(Position::new(1, 1))
         );
     }
 
