@@ -63,6 +63,7 @@ struct ImeState {
 
 struct ParagraphGeom {
     index: usize,
+    rect: Rect,
     origin: Pos2,
     galley: Arc<egui::Galley>,
     map: OffsetMap,
@@ -490,6 +491,7 @@ pub struct DesknoteApp {
     selected_media: BTreeSet<(usize, usize)>,
     extra_ranges: Vec<(Position<usize>, Position<usize>)>,
     media_anchor: Option<(usize, usize)>,
+    selection_click: bool,
     pending: HashMap<String, f32>,
     pending_failed: bool,
     save_wait: Option<SaveWait>,
@@ -581,6 +583,7 @@ impl DesknoteApp {
             selected_media: BTreeSet::new(),
             extra_ranges: Vec::new(),
             media_anchor: None,
+            selection_click: false,
             pending: HashMap::new(),
             pending_failed: false,
             save_wait: None,
@@ -823,6 +826,7 @@ impl DesknoteApp {
     }
 
     fn click_image_selection(&mut self, pos: (usize, usize), ctrl: bool, shift: bool) {
+        self.selection_click = true;
         if ctrl {
             if !self.selected_media.remove(&pos) {
                 self.selected_media.insert(pos);
@@ -2428,11 +2432,35 @@ impl DesknoteApp {
         };
         let height = galley.size().y.max(line_height);
         // 左右留白也包进段落控件：拖到正文外侧时指针仍算在段落上，选区能到段首/段尾
-        // 空段落（回车产生的空行）不接管拖拽，让空白处框选从这里起拖
+        // 空段落只在行首（光标所在位置）接管拖拽，其余空白处仍交给框选
         let blank = cells
             .iter()
             .all(|cell| matches!(cell, Cell::Text('\n', ..)));
-        let sense = if blank {
+        let cursor = ui.cursor().min;
+        let pointer = ui.input(|input| input.pointer.latest_pos());
+        let head = Rect::from_min_max(
+            cursor,
+            pos2(cursor.x + pad + text_size, cursor.y + height),
+        );
+        let at_head = blank && pointer.is_some_and(|pos| head.contains(pos));
+        // 图片/文件右侧的空白处也交给框选，不进入段落拖选
+        let has_media = cells
+            .iter()
+            .any(|cell| matches!(cell, Cell::Media(..)));
+        let after_media = has_media
+            && pointer.is_some_and(|pos| {
+                pos.x >= cursor.x
+                    && pos.y >= cursor.y
+                    && pos.y <= cursor.y + height
+                    && galley.rows.iter().any(|row| {
+                        let row_rect =
+                            row.rect().translate(egui::vec2(cursor.x + pad, cursor.y));
+                        pos.y >= row_rect.min.y
+                            && pos.y <= row_rect.max.y
+                            && pos.x > row_rect.max.x
+                    })
+            });
+        let sense = if (blank && !at_head) || after_media {
             Sense::click()
         } else {
             Sense::click_and_drag()
@@ -2523,6 +2551,7 @@ impl DesknoteApp {
             .collect();
         self.layout.push(ParagraphGeom {
             index,
+            rect,
             origin,
             galley: galley.clone(),
             map: map.clone(),
@@ -2548,7 +2577,7 @@ impl DesknoteApp {
             && self.editor.has_focus(ui.ctx())
             && selection
                 .as_ref()
-                .is_some_and(|sel| position_selected(sel, index, 0))
+                .is_some_and(|sel| position_selected(sel, index, 0) || blank_end_selected(sel, index))
         {
             ui.painter().rect_filled(
                 Rect::from_min_size(origin, egui::vec2(line_height * 0.5, line_height)),
@@ -4983,8 +5012,16 @@ impl DesknoteApp {
                         // 这里去掉段落间额外空隙，否则两种换行看起来行距不同。
                         let item_spacing_y = ui.spacing().item_spacing.y;
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        let selection_before_draw = self.editor.selection().cloned();
+                        self.selection_click = false;
                         for index in 0..count {
                             self.draw_paragraph(ui, index, inner_w, page_pad, ink, &matches);
+                        }
+                        // 段落里的鼠标点击/拖选发生在 editor.input 之后，这里补上清理
+                        if self.editor.selection().cloned() != selection_before_draw
+                            && !self.selection_click
+                        {
+                            self.clear_multi_selection();
                         }
                         ui.spacing_mut().item_spacing.y = item_spacing_y;
                         ui.add_space(if collapsed { 14.5 } else { 64.0 });
@@ -6535,33 +6572,59 @@ fn marquee_hit(
     let mut hi: Option<Position<usize>> = None;
     let mut media = Vec::new();
     for geom in layout {
-        if doc
-            .paragraph_cells(geom.index)
-            .is_none_or(|cells| cells.is_empty())
-        {
+        let Some(cells) = doc.paragraph_cells(geom.index) else {
             continue;
-        }
-        let mut cumulative = 0usize;
-        for row in &geom.galley.rows {
-            let row_rect = row.rect().translate(geom.origin.to_vec2());
-            if row_rect.intersects(rect) {
-                let inter = row_rect.intersect(rect);
-                let left = row.char_at(inter.left() - row_rect.left()).0;
-                let right = row.char_at(inter.right() - row_rect.left()).0;
-                extend_span(
-                    &mut lo,
-                    &mut hi,
-                    Position::new(geom.index, geom.map.to_model(cumulative + left)),
-                    Position::new(geom.index, geom.map.to_model(cumulative + right)),
-                );
+        };
+        let blank = cells
+            .iter()
+            .all(|cell| matches!(cell, Cell::Text('\n', ..)));
+        if blank {
+            // Empty/newline-only lines have no glyphs to intersect horizontally;
+            // use the paragraph's full line box so the marquee can select them.
+            if geom.rect.intersects(rect) {
+                let start = Position::new(geom.index, 0);
+                let end = if !cells.is_empty() {
+                    Position::new(geom.index, cells.len())
+                } else if geom.index + 1 < doc.paragraph_count() {
+                    Position::new(geom.index + 1, 0)
+                } else {
+                    Position::new(geom.index, 0)
+                };
+                extend_span(&mut lo, &mut hi, start, end);
             }
-            cumulative += row.glyphs.len() + usize::from(row.ends_with_newline);
+        } else {
+            let mut cumulative = 0usize;
+            for row in &geom.galley.rows {
+                let row_rect = row.rect().translate(geom.origin.to_vec2());
+                if row_rect.intersects(rect) {
+                    let inter = row_rect.intersect(rect);
+                    let left = row.char_at(inter.left() - row_rect.left()).0;
+                    let right = row.char_at(inter.right() - row_rect.left()).0;
+                    extend_span(
+                        &mut lo,
+                        &mut hi,
+                        Position::new(geom.index, geom.map.to_model(cumulative + left)),
+                        Position::new(geom.index, geom.map.to_model(cumulative + right)),
+                    );
+                }
+                cumulative += row.glyphs.len() + usize::from(row.ends_with_newline);
+            }
         }
         for &(atom_rect, offset) in &geom.atoms {
             if atom_rect.intersects(rect) {
                 media.push((geom.index, offset));
             }
         }
+    }
+    // A trailing empty paragraph has no following position to anchor past it;
+    // select the break before it instead so the line is still selectable.
+    if let (Some(l), Some(h)) = (&lo, &hi)
+        && l == h
+        && h.paragraph > 0
+        && doc.paragraph_cells(h.paragraph).is_some_and(|cells| cells.is_empty())
+    {
+        let prev_len = doc.paragraph_cells(h.paragraph - 1).map_or(0, |cells| cells.len());
+        lo = Some(Position::new(h.paragraph - 1, prev_len));
     }
     let range = match (lo, hi) {
         (Some(lo), Some(hi)) if lo != hi && doc.range_has_text(&lo, &hi) => Some((lo, hi)),
@@ -6606,6 +6669,23 @@ fn position_selected(selection: &Selection<usize>, paragraph: usize, offset: usi
     };
     let pos = (paragraph, offset);
     low <= pos && pos < high
+}
+
+/// A selection ending at the start of a blank line covers that line visually,
+/// since the line has no characters of its own for the half-open range to hit.
+fn blank_end_selected(selection: &Selection<usize>, paragraph: usize) -> bool {
+    if selection.is_caret() {
+        return false;
+    }
+    let anchor = (selection.anchor.paragraph, selection.anchor.offset);
+    let focus = (selection.focus.paragraph, selection.focus.offset);
+    let (low, high) = if anchor <= focus {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    let pos = (paragraph, 0);
+    low < pos && pos == high
 }
 
 fn fit_text(
@@ -7337,7 +7417,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_paragraph_drag_starts_marquee_instead_of_selecting_following_text() {
+    fn empty_paragraph_head_drags_normal_selection_body_starts_marquee() {
         let ctx = egui::Context::default();
         let mut app = DesknoteApp::new_window(&ctx, None, false);
         app.doc = NoteDoc::from_html("<p>abc</p><p></p><p>def</p>");
@@ -7353,8 +7433,9 @@ mod tests {
         };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
-        let empty = app.layout[1].origin + egui::vec2(100.0, 10.0);
-        let below = app.layout[2].origin + egui::vec2(110.0, 100.0);
+        let head = app.layout[1].origin + egui::vec2(2.0, 10.0);
+        let body = app.layout[1].origin + egui::vec2(100.0, 10.0);
+        let target = app.layout[2].origin + egui::vec2(120.0, 10.0);
         let mods = Modifiers::default();
         let button = |pos: Pos2, pressed: bool| Event::PointerButton {
             pos,
@@ -7363,22 +7444,101 @@ mod tests {
             modifiers: mods,
         };
         // 点击空行仍把光标放到空行
-        run(&mut app, vec![Event::PointerMoved(empty)]);
-        run(&mut app, vec![Event::PointerMoved(empty), button(empty, true)]);
-        run(&mut app, vec![Event::PointerMoved(empty), button(empty, false)]);
+        run(&mut app, vec![Event::PointerMoved(body)]);
+        run(&mut app, vec![Event::PointerMoved(body), button(body, true)]);
+        run(&mut app, vec![Event::PointerMoved(body), button(body, false)]);
         let selection = app.editor.selection().unwrap();
         assert_eq!((selection.anchor.paragraph, selection.anchor.offset), (1, 0));
         assert_eq!((selection.focus.paragraph, selection.focus.offset), (1, 0));
-        // 从空行拖到文末空白处应触发框选，而不是把后续内容整段选中
-        run(&mut app, vec![Event::PointerMoved(empty)]);
-        run(&mut app, vec![Event::PointerMoved(empty), button(empty, true)]);
-        run(&mut app, vec![Event::PointerMoved(empty + (below - empty) * 0.5)]);
-        run(&mut app, vec![Event::PointerMoved(below)]);
+        // 从空行首部起拖触发常规选区
+        run(&mut app, vec![Event::PointerMoved(head)]);
+        run(&mut app, vec![Event::PointerMoved(head), button(head, true)]);
+        run(&mut app, vec![Event::PointerMoved(head + (target - head) * 0.5)]);
+        run(&mut app, vec![Event::PointerMoved(target)]);
+        run(&mut app, vec![Event::PointerMoved(target), button(target, false)]);
+        assert!(app.marquee.is_none());
+        let selection = app.editor.selection().unwrap();
+        assert_eq!((selection.anchor.paragraph, selection.anchor.offset), (1, 0));
+        assert_eq!((selection.focus.paragraph, selection.focus.offset), (2, 3));
+        // 从空行其余空白处起拖仍触发框选
+        run(&mut app, vec![Event::PointerMoved(body)]);
+        run(&mut app, vec![Event::PointerMoved(body), button(body, true)]);
+        run(&mut app, vec![Event::PointerMoved(body + (target - body) * 0.5)]);
+        run(&mut app, vec![Event::PointerMoved(target)]);
         assert!(app.marquee.is_some());
-        run(&mut app, vec![Event::PointerMoved(below), button(below, false)]);
-        let selection = app.editor.selection().unwrap();
-        assert_eq!((selection.anchor.paragraph, selection.anchor.offset), (1, 0));
-        assert_eq!((selection.focus.paragraph, selection.focus.offset), (1, 0));
+        run(&mut app, vec![Event::PointerMoved(target), button(target, false)]);
+    }
+
+    #[test]
+    fn drag_after_media_starts_marquee() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html(
+            "<p><img src=\"attachment://0123456789abcdef\"></p><p>abc</p>",
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |app: &mut DesknoteApp, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_window(ui));
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let after = app.layout[0].origin + egui::vec2(300.0, 10.0);
+        let target = app.layout[1].origin + egui::vec2(30.0, 10.0);
+        let mods = Modifiers::default();
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: mods,
+        };
+        run(&mut app, vec![Event::PointerMoved(after)]);
+        run(&mut app, vec![Event::PointerMoved(after), button(after, true)]);
+        run(&mut app, vec![Event::PointerMoved(after + (target - after) * 0.5)]);
+        run(&mut app, vec![Event::PointerMoved(target)]);
+        assert!(app.marquee.is_some());
+        run(&mut app, vec![Event::PointerMoved(target), button(target, false)]);
+    }
+
+    #[test]
+    fn marquee_selects_blank_lines() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html("<p>abc</p><p></p><p>def</p>");
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |app: &mut DesknoteApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_window(ui));
+            out.textures_delta.clear();
+        };
+        run(&mut app);
+        run(&mut app);
+        let blank = app.layout[1].rect;
+        let hit = marquee_selection(&app.layout, &app.doc, blank.shrink(2.0)).unwrap();
+        assert_eq!((hit.anchor.paragraph, hit.anchor.offset), (1, 0));
+        assert_eq!((hit.focus.paragraph, hit.focus.offset), (2, 0));
+        // 连同上一行文字一起框选时，空行仍被包含在选区内
+        let both = Rect::from_min_max(app.layout[0].rect.min, blank.max);
+        let hit = marquee_selection(&app.layout, &app.doc, both.shrink(2.0)).unwrap();
+        assert_eq!((hit.anchor.paragraph, hit.anchor.offset), (0, 0));
+        assert_eq!((hit.focus.paragraph, hit.focus.offset), (2, 0));
+        assert!(position_selected(&hit, 1, 0));
+        // 文末空行也能单独框选
+        app.doc = NoteDoc::from_html("<p>abc</p><p></p>");
+        run(&mut app);
+        run(&mut app);
+        let hit = marquee_selection(&app.layout, &app.doc, app.layout[1].rect.shrink(2.0)).unwrap();
+        assert_eq!((hit.anchor.paragraph, hit.anchor.offset), (0, 3));
+        assert_eq!((hit.focus.paragraph, hit.focus.offset), (1, 0));
+        assert!(blank_end_selected(&hit, 1));
     }
 
     #[test]
@@ -7627,6 +7787,43 @@ mod tests {
     }
 
     #[test]
+    fn mouse_selection_clears_media_highlight() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html(
+            "<p><img src=\"attachment://0123456789abcdef\"></p><p>abc</p>",
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |app: &mut DesknoteApp, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_window(ui));
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        app.selected_media.insert((0, 0));
+        app.extra_ranges
+            .push((Position::new(1, 0), Position::new(1, 1)));
+        app.editor.select(Selection::caret(Position::new(0, 0)));
+        let target = app.layout[1].origin + egui::vec2(5.0, 10.0);
+        let button = |pressed: bool| Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        run(&mut app, vec![Event::PointerMoved(target)]);
+        run(&mut app, vec![Event::PointerMoved(target), button(true)]);
+        run(&mut app, vec![Event::PointerMoved(target), button(false)]);
+        assert!(app.selected_media.is_empty());
+        assert!(app.extra_ranges.is_empty());
+    }
+
+    #[test]
     fn image_multi_selection_supports_ctrl_toggle_and_shift_range() {
         let ctx = egui::Context::default();
         let mut app = DesknoteApp::new_window(&ctx, None, false);
@@ -7767,6 +7964,7 @@ mod tests {
             let origin = pos2(100.0, 100.0);
             let geom = ParagraphGeom {
                 index: 0,
+                rect: Rect::from_min_size(origin, galley.rect.size()),
                 origin,
                 galley: galley.clone(),
                 map,

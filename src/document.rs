@@ -415,9 +415,12 @@ impl NoteDoc {
             return false;
         };
         span_list.into_iter().any(|(paragraph, range)| {
-            self.paragraphs[paragraph].cells[range].iter().any(|cell| {
+            let cells = &self.paragraphs[paragraph].cells;
+            cells[range].iter().any(|cell| {
                 matches!(cell, Cell::Text(c, _, _) if *c != '\n' && *c != '\u{FFFC}')
-            })
+            }) || cells
+                .iter()
+                .all(|cell| matches!(cell, Cell::Text('\n', ..)))
         })
     }
 
