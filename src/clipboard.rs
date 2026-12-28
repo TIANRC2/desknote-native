@@ -143,9 +143,7 @@ pub fn write_clipboard_in(
     images: &[String],
     files: &[ClipFile],
 ) -> Result<bool, String> {
-    let needs_temp =
-        !images.is_empty() || files.iter().any(|file| !crate::attachments::is_link_key(&file.file));
-    let prepared = if needs_temp {
+    let prepared = if !images.is_empty() {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir).is_ok()
     } else {
@@ -160,7 +158,7 @@ pub fn write_clipboard_in(
     } else {
         vec![None; images.len()]
     };
-    let file_paths = write_files(store, files, prepared.then_some(dir));
+    let file_paths = write_files(store, files);
     let complete = image_paths.iter().all(Option::is_some) && file_paths.len() == files.len();
     LAST_COMPLETE.store(complete, Ordering::Relaxed);
     write_formats(html, text, images, &image_paths, &file_paths)?;
@@ -252,19 +250,11 @@ fn image_ext(mime: &str) -> &'static str {
     }
 }
 
-fn write_files(store: &AttachmentStore, files: &[ClipFile], dir: Option<&Path>) -> Vec<PathBuf> {
+// 引用附件和单独保存的缓存附件都已有带原名的真实路径，直接交给文件列表即可
+fn write_files(store: &AttachmentStore, files: &[ClipFile]) -> Vec<PathBuf> {
     files
         .iter()
-        .filter_map(|file| {
-            if crate::attachments::is_link_key(&file.file) {
-                return store.resolve_key(&file.file);
-            }
-            let dir = dir?;
-            let source = store.resolve_key(&file.file)?;
-            let path = unique_path(dir, &file.name);
-            fs::copy(source, &path).ok()?;
-            Some(path)
-        })
+        .filter_map(|file| store.resolve_key(&file.file))
         .collect()
 }
 
@@ -285,26 +275,6 @@ pub(crate) fn safe_file_name(name: &str) -> String {
         "file".to_string()
     } else {
         cleaned
-    }
-}
-
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let name = safe_file_name(name);
-    let path = dir.join(&name);
-    if !path.exists() {
-        return path;
-    }
-    let (stem, ext) = match name.rfind('.') {
-        Some(index) if index > 0 => (&name[..index], &name[index..]),
-        _ => (name.as_str(), ""),
-    };
-    let mut number = 2;
-    loop {
-        let path = dir.join(format!("{stem} ({number}){ext}"));
-        if !path.exists() {
-            return path;
-        }
-        number += 1;
     }
 }
 
@@ -363,16 +333,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temp_file_names_are_safe_and_unique() {
-        let dir = std::env::temp_dir().join("desknote-native-clip-name-test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let first = unique_path(&dir, r"..\报告.pdf");
-        assert_eq!(first.file_name().unwrap(), "报告.pdf");
-        fs::write(&first, b"a").unwrap();
-        let second = unique_path(&dir, "报告.pdf");
-        assert_eq!(second.file_name().unwrap(), "报告 (2).pdf");
-        let _ = fs::remove_dir_all(&dir);
+    fn temp_file_names_are_safe() {
+        assert_eq!(safe_file_name(r"..\报告.pdf"), "报告.pdf");
+        assert_eq!(safe_file_name("a<b>.txt"), "a_b_.txt");
+        assert_eq!(safe_file_name(" "), "file");
     }
 
     #[test]

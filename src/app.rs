@@ -1740,7 +1740,7 @@ impl DesknoteApp {
             .ok_or_else(|| "无法读取原图".to_string())?;
         crate::annotate::rasterize(&mut image, annotations);
         let png = crate::annotate::encode_png(&image)?;
-        let key = self.store.import_bytes(&png)?;
+        let key = self.store.import_bytes(&png, "annotated.png")?;
         Ok(format!("attachment://{key}"))
     }
 

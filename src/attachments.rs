@@ -56,6 +56,7 @@ static EVENTS: LazyLock<Mutex<Vec<AttachmentEvent>>> = LazyLock::new(Default::de
 static CONTEXT: LazyLock<Mutex<Option<eframe::egui::Context>>> = LazyLock::new(Default::default);
 static IMPORTING: AtomicU64 = AtomicU64::new(0);
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
 pub fn set_context(ctx: eframe::egui::Context) {
     *CONTEXT.lock().unwrap() = Some(ctx);
@@ -160,8 +161,18 @@ impl AttachmentStore {
         if let Some(path) = self.links.lock().unwrap().get(key).cloned() {
             return path.is_file().then_some(path);
         }
-        let path = self.cache_dir.join(key);
-        path.is_file().then_some(path)
+        // 每个附件一个文件夹，内含带原名和扩展名的文件；跳过 Word 的 ~$ 锁文件、~WRL 临时文件和隐藏文件
+        fs::read_dir(self.cache_dir.join(key))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !name.starts_with('~') && !name.starts_with('.'))
+            })
     }
 
     pub fn resolve(&self, src: &str) -> Option<PathBuf> {
@@ -320,27 +331,16 @@ impl AttachmentStore {
         Some((rgba, size))
     }
 
-    /// Store bytes by content hash, sharing blobs with the existing cache format.
-    pub fn import_bytes(&self, bytes: &[u8]) -> Result<String, String> {
+    /// Store bytes as a new unique attachment folder; the cached file keeps its original name.
+    pub fn import_bytes(&self, bytes: &[u8], name: &str) -> Result<String, String> {
         fs::create_dir_all(&self.cache_dir).map_err(|e| e.to_string())?;
-        let hash = content_hash(bytes);
-        let mut key = hash.clone();
-        let mut suffix = 1;
-        loop {
-            let path = self.cache_dir.join(&key);
-            if path.exists() {
-                let same =
-                    path.is_file() && fs::read(&path).map(|stored| stored == bytes).unwrap_or(false);
-                if same {
-                    return Ok(key);
-                }
-                key = format!("{hash}-{suffix}");
-                suffix += 1;
-                continue;
-            }
-            fs::write(&path, bytes).map_err(|e| e.to_string())?;
-            return Ok(key);
+        let (key, dir) = create_key_dir(&self.cache_dir)?;
+        let path = dir.join(crate::clipboard::safe_file_name(name));
+        if let Err(error) = fs::write(&path, bytes) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error.to_string());
         }
+        Ok(key)
     }
 }
 
@@ -477,7 +477,7 @@ fn cached_media(key: String, prepared: &PreparedFile) -> crate::document::Media 
     }
 }
 
-// 边读边写临时文件，顺便算出内容哈希；完成后按内容键归档
+// 边读边写临时文件；完成后放进独立附件文件夹，保留原名和扩展名
 fn import_prepared_streamed(
     cache_dir: &Path,
     prepared: &PreparedFile,
@@ -490,8 +490,7 @@ fn import_prepared_streamed(
         .map(|meta| meta.len())
         .unwrap_or(prepared.size);
     let (temp_path, mut target) = create_temp(cache_dir)?;
-    let written = (|| -> Result<(u64, u64), String> {
-        let mut hash = HASH_SEED;
+    let written = (|| -> Result<(), String> {
         let mut len = 0u64;
         let mut reported = 0u64;
         progress(0, total);
@@ -503,7 +502,6 @@ fn import_prepared_streamed(
             if read == 0 {
                 break;
             }
-            hash = hash_bytes(hash, &buffer[..read]);
             target
                 .write_all(&buffer[..read])
                 .map_err(|e| e.to_string())?;
@@ -516,17 +514,14 @@ fn import_prepared_streamed(
         if len != reported {
             progress(len, total);
         }
-        Ok((hash, len))
+        Ok(())
     })();
     drop(target);
-    let (hash, len) = match written {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error);
-        }
-    };
-    match commit_temp(cache_dir, &temp_path, hash, len) {
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    match commit_temp(cache_dir, &temp_path, &prepared.name) {
         Ok(key) => Ok(key),
         Err(error) => {
             let _ = fs::remove_file(&temp_path);
@@ -552,54 +547,41 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File), String> {
     Err("无法创建附件临时文件".to_string())
 }
 
-// 把临时文件按内容键改名归档；同键同内容复用，不同内容换后缀，绝不覆盖
-fn commit_temp(dir: &Path, temp: &Path, hash: u64, len: u64) -> Result<String, String> {
-    let base = format!("{hash:016x}");
-    let mut key = base.clone();
-    let mut suffix = 1;
-    loop {
-        let target = dir.join(&key);
-        if !target.exists() {
-            fs::rename(temp, &target).map_err(|e| e.to_string())?;
-            return Ok(key);
-        }
-        if same_file(&target, temp, len) {
-            let _ = fs::remove_file(temp);
-            return Ok(key);
-        }
-        key = format!("{base}-{suffix}");
-        suffix += 1;
-    }
+fn new_key() -> String {
+    let time = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+    format!("{:016x}", hash_bytes(time ^ counter, &counter.to_le_bytes()))
 }
 
-// 逐块比对，重名的大文件也不会整份读进内存
-fn same_file(a: &Path, b: &Path, len: u64) -> bool {
-    let same_size = fs::metadata(a)
-        .map(|meta| meta.is_file() && meta.len() == len)
-        .unwrap_or(false);
-    if !same_size {
-        return false;
-    }
-    let (Ok(mut a), Ok(mut b)) = (fs::File::open(a), fs::File::open(b)) else {
-        return false;
-    };
-    let mut left = vec![0u8; 1 << 20];
-    let mut right = vec![0u8; 1 << 20];
-    let mut offset = 0u64;
-    while offset < len {
-        let size = ((len - offset) as usize).min(left.len());
-        if a.read_exact(&mut left[..size]).is_err() || b.read_exact(&mut right[..size]).is_err() {
-            return false;
+// 建一个新的附件文件夹；键冲突时换下一个
+fn create_key_dir(cache_dir: &Path) -> Result<(String, PathBuf), String> {
+    for _ in 0..32 {
+        let key = new_key();
+        let dir = cache_dir.join(&key);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((key, dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
         }
-        if left[..size] != right[..size] {
-            return false;
-        }
-        offset += size as u64;
     }
-    true
+    Err("无法创建附件文件夹".to_string())
 }
 
-/// Copy content-addressed blobs to a new cache directory, then remove them from the old one.
+// 把临时文件放进附件文件夹，用原文件名；单个文件夹里只放这一个文件
+fn commit_temp(dir: &Path, temp: &Path, name: &str) -> Result<String, String> {
+    let (key, folder) = create_key_dir(dir)?;
+    let target = folder.join(crate::clipboard::safe_file_name(name));
+    if let Err(error) = fs::rename(temp, &target) {
+        let _ = fs::remove_dir_all(&folder);
+        return Err(error.to_string());
+    }
+    Ok(key)
+}
+
+/// Copy attachment folders to a new cache directory, then remove them from the old one.
 pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<usize, String> {
     if same_dir(from, to) {
         return Ok(0);
@@ -609,7 +591,7 @@ pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<usize, String> {
     if let Ok(entries) = fs::read_dir(from) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_dir() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -620,33 +602,36 @@ pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<usize, String> {
             }
             let dest = to.join(name);
             if dest.exists() {
-                if !dest.is_file() {
-                    return Err(format!("缓存位置里已有同名文件夹：{name}"));
-                }
-                let same = fs::read(&dest)
-                    .ok()
-                    .zip(fs::read(&path).ok())
-                    .is_some_and(|(a, b)| a == b);
-                if !same {
-                    return Err(format!("目标位置已有同名但内容不同的文件：{name}"));
-                }
-                continue;
+                return Err(format!("目标位置已有同名文件夹：{name}"));
             }
-            fs::copy(&path, &dest).map_err(|e| format!("复制缓存失败：{e}"))?;
+            fs::create_dir(&dest).map_err(|e| format!("复制缓存失败：{e}"))?;
+            let copied = fs::read_dir(&path).and_then(|entries| {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.path().is_file() {
+                        fs::copy(entry.path(), dest.join(entry.file_name()))?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = copied {
+                let _ = fs::remove_dir_all(&dest);
+                return Err(format!("复制缓存失败：{error}"));
+            }
             moved += 1;
         }
     }
     if let Ok(entries) = fs::read_dir(from) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_dir() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
             if valid_key_text(name) {
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir_all(&path);
             }
         }
     }
@@ -714,7 +699,7 @@ fn cleanup_files(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_dir() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -734,7 +719,8 @@ fn cleanup_files(
                 continue;
             }
         }
-        if fs::remove_file(&path).is_ok() {
+        // Word 等程序还开着时会删不掉，留到下次清理
+        if fs::remove_dir_all(&path).is_ok() {
             deleted += 1;
         }
     }
@@ -761,7 +747,7 @@ pub fn media_from_color_image(
     image::DynamicImage::ImageRgba8(buffer)
         .write_to(&mut cursor, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
-    let key = store.import_bytes(cursor.get_ref())?;
+    let key = store.import_bytes(cursor.get_ref(), "image.png")?;
     Ok(crate::document::Media::Image {
         src: format!("{REF_PREFIX}{key}"),
         alt: String::new(),
@@ -772,26 +758,20 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     shell::open_path(path)
 }
 
-/// 打开附件：引用附件直接用原路径；缓存附件先复制到带原文件名/扩展名的临时文件。
+/// 打开附件：引用附件打开原路径；单独保存的附件直接打开缓存里的文件，编辑直接写回缓存。
 pub fn open_attachment_file(
     store: &AttachmentStore,
     file: &str,
-    name: &str,
+    _name: &str,
 ) -> Result<(), String> {
-    if is_link_key(file) {
-        let path = store
-            .resolve_key(file)
-            .ok_or_else(|| "找不到原文件".to_string())?;
-        return open_path(&path);
-    }
-    let source = store
-        .resolve_key(file)
-        .ok_or_else(|| "附件不存在或已被清理".to_string())?;
-    let dir = std::env::temp_dir().join("desknote-open").join(file);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = dir.join(crate::clipboard::safe_file_name(name));
-    fs::copy(&source, &target).map_err(|e| e.to_string())?;
-    open_path(&target)
+    let path = store.resolve_key(file).ok_or_else(|| {
+        if is_link_key(file) {
+            "找不到原文件".to_string()
+        } else {
+            "附件不存在或已被清理".to_string()
+        }
+    })?;
+    open_path(&path)
 }
 
 pub fn reveal_path(path: &Path) -> Result<(), String> {
@@ -868,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn import_dedupes_and_thumbnail_loads() {
+    fn import_creates_unique_folders_and_thumbnail_loads() {
         let dir = std::env::temp_dir().join(format!("desknote-native-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = AttachmentStore {
@@ -877,17 +857,19 @@ mod tests {
             index_path: dir.join("attachments.json"),
             notes: BTreeMap::new(),
         };
-        let key1 = store.import_bytes(b"hello").unwrap();
-        let key2 = store.import_bytes(b"hello").unwrap();
-        assert_eq!(key1, key2);
-        assert!(dir.join(&key1).is_file());
+        let key1 = store.import_bytes(b"hello", "通知.txt").unwrap();
+        let key2 = store.import_bytes(b"hello", "通知.txt").unwrap();
+        assert_ne!(key1, key2);
+        assert!(dir.join(&key1).join("通知.txt").is_file());
+        assert!(dir.join(&key2).join("通知.txt").is_file());
+        assert_eq!(store.resolve_key(&key1), Some(dir.join(&key1).join("通知.txt")));
 
         let image = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
         let mut cursor = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(image)
             .write_to(&mut cursor, image::ImageFormat::Png)
             .unwrap();
-        let key = store.import_bytes(cursor.get_ref()).unwrap();
+        let key = store.import_bytes(cursor.get_ref(), "image.png").unwrap();
         let src = format!("{REF_PREFIX}{key}");
         let (thumb, size) = store.load_thumbnail(&src, 200, 128).unwrap();
         assert_eq!(size, [4, 2]);
@@ -903,7 +885,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("files")).unwrap();
         let cache_key = "0123456789abcdef";
-        fs::write(dir.join("files").join(cache_key), b"x").unwrap();
+        let folder = dir.join("files").join(cache_key);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("~$报告.docx"), b"lock").unwrap();
+        fs::write(folder.join("报告.docx"), b"x").unwrap();
         let linked = dir.join("原文件.log");
         fs::write(&linked, b"y").unwrap();
         let link_key = "link-fedcba9876543210";
@@ -915,10 +900,7 @@ mod tests {
             index_path: dir.join("attachments.json"),
             notes: BTreeMap::new(),
         };
-        assert_eq!(
-            store.resolve_key(cache_key),
-            Some(dir.join("files").join(cache_key))
-        );
+        assert_eq!(store.resolve_key(cache_key), Some(folder.join("报告.docx")));
         assert_eq!(store.resolve_key(link_key), Some(linked));
         assert_eq!(
             store.resolve(&format!("{REF_PREFIX}{link_key}")),
@@ -1016,15 +998,15 @@ mod tests {
         assert_eq!(reports.first(), Some(&(0, len)));
         assert!(reports.iter().any(|&(done, total)| done == len && total == len));
         assert!(reports.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-        assert_eq!(key, content_hash(&vec![7u8; len as usize]));
-        assert!(cache.join(&key).is_file());
+        assert!(cache.join(&key).join("大文件.bin").is_file());
         assert_eq!(
             fs::read_dir(&cache).unwrap().count(),
             1,
             "临时文件应已被归档或清理"
         );
         let again = import_prepared_streamed(&cache, &prepared, &mut |_, _| {}).unwrap();
-        assert_eq!(again, key);
+        assert_ne!(again, key);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1037,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_cache_moves_hash_files_and_keeps_user_files() {
+    fn migrate_cache_moves_attachment_folders_and_keeps_user_files() {
         let dir = std::env::temp_dir().join(format!(
             "desknote-native-migrate-test-{}",
             std::process::id()
@@ -1045,12 +1027,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let from = dir.join("old");
         let to = dir.join("new");
-        fs::create_dir_all(&from).unwrap();
-        fs::write(from.join("0123456789abcdef"), b"blob").unwrap();
+        fs::create_dir_all(from.join("0123456789abcdef")).unwrap();
+        fs::write(from.join("0123456789abcdef").join("报告.docx"), b"blob").unwrap();
         fs::write(from.join("我的笔记.txt"), b"user").unwrap();
         let moved = migrate_cache_dir(&from, &to).unwrap();
         assert_eq!(moved, 1);
-        assert!(to.join("0123456789abcdef").is_file());
+        assert!(to.join("0123456789abcdef").join("报告.docx").is_file());
         assert!(!from.join("0123456789abcdef").exists());
         assert!(from.join("我的笔记.txt").is_file());
         let _ = fs::remove_dir_all(&dir);

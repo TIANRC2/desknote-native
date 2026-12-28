@@ -187,7 +187,7 @@ fn poll() {
                 return;
             };
             let store = AttachmentStore::load();
-            let Ok(key) = store.import_bytes(&bytes) else {
+            let Ok(key) = store.import_bytes(&bytes, "image.png") else {
                 return;
             };
             let src = format!("attachment://{key}");
