@@ -91,6 +91,9 @@ impl Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Paragraph {
     pub cells: Vec<Cell>,
+    /// 自动添加文本切出的空行或被拆开的后半段所属的自动条目：
+    /// 移除该条目时，空段落一并删除，后半段并回前一段，避免留下多余换行
+    auto_joins: Vec<u64>,
 }
 
 impl Paragraph {
@@ -462,7 +465,10 @@ impl NoteDoc {
                 if !line.is_empty() {
                     parts.push(line);
                 }
-                block.push(Paragraph { cells });
+                block.push(Paragraph {
+                    cells,
+                    auto_joins: Vec::new(),
+                });
             }
             let text = parts.join("\n");
             if !text.is_empty() {
@@ -491,6 +497,7 @@ impl NoteDoc {
                 Piece::Range(mut block) => paragraphs.append(&mut block),
                 Piece::Media(media) => paragraphs.push(Paragraph {
                     cells: vec![Cell::Media(media, None)],
+                    auto_joins: Vec::new(),
                 }),
             }
         }
@@ -619,42 +626,51 @@ impl NoteDoc {
         }
         let lines: Vec<Paragraph> = text
             .split('\n')
-            .map(|line| Paragraph {
-                cells: line
+            .map(|line| {
+                let cells: Vec<Cell> = line
                     .chars()
                     .map(|ch| Cell::Text(ch, Marks::default(), Some(id)))
-                    .collect(),
+                    .collect();
+                let mut auto_joins = Vec::new();
+                if cells.is_empty() {
+                    auto_joins.push(id);
+                }
+                Paragraph { cells, auto_joins }
             })
             .collect();
-        let empty = self.paragraphs[at.paragraph].cells.is_empty();
         self.snapshot();
-        if empty {
-            let mut lines = lines.into_iter();
-            let first = lines.next()?;
-            self.paragraphs[at.paragraph].cells = first.cells;
-            let rest: Vec<Paragraph> = lines.collect();
-            let rest_len = rest.len();
-            self.paragraphs
-                .splice(at.paragraph + 1..at.paragraph + 1, rest);
-            let end_paragraph = at.paragraph + rest_len;
-            let end_offset = self.paragraphs[end_paragraph].len();
-            return Some(Position::new(end_paragraph, end_offset));
-        }
-        let mut cells = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
-        let tail = cells.split_off(at.offset);
+        let paragraph = &mut self.paragraphs[at.paragraph];
+        let tail = paragraph.cells.split_off(at.offset);
+        let before = std::mem::take(&mut paragraph.cells);
+        let outer_joins = std::mem::take(&mut paragraph.auto_joins);
+        let before_nonempty = !before.is_empty();
+        let tail_nonempty = !tail.is_empty();
         let line_count = lines.len();
         let mut replacement = Vec::with_capacity(line_count + 2);
-        if !cells.is_empty() {
-            replacement.push(Paragraph { cells });
+        if before_nonempty {
+            replacement.push(Paragraph {
+                cells: before,
+                auto_joins: outer_joins.clone(),
+            });
         }
         let first_line = replacement.len();
         replacement.extend(lines);
-        if !tail.is_empty() {
-            replacement.push(Paragraph { cells: tail });
+        let last_line = first_line + line_count - 1;
+        if tail_nonempty {
+            let mut auto_joins = outer_joins;
+            if before_nonempty {
+                auto_joins.push(id);
+            }
+            replacement.push(Paragraph {
+                cells: tail,
+                auto_joins,
+            });
+        } else if !before_nonempty {
+            replacement[last_line].auto_joins.extend(outer_joins);
         }
         self.paragraphs
             .splice(at.paragraph..=at.paragraph, replacement);
-        let end_paragraph = at.paragraph + first_line + line_count - 1;
+        let end_paragraph = at.paragraph + last_line;
         let end_offset = self.paragraphs[end_paragraph].len();
         Some(Position::new(end_paragraph, end_offset))
     }
@@ -669,30 +685,46 @@ impl NoteDoc {
         if at.offset > len {
             return None;
         }
-        let paragraph = &self.paragraphs[at.paragraph];
-        let empty = paragraph.cells.is_empty();
+        let cell = Cell::Media(media, Some(id));
+        let empty = self.paragraphs[at.paragraph].cells.is_empty();
         let continue_row = at.offset == len
             && matches!(
-                paragraph.cells.last(),
+                self.paragraphs[at.paragraph].cells.last(),
                 Some(Cell::Media(Media::Image { .. }, _))
             );
-        let cell = Cell::Media(media, Some(id));
         self.snapshot();
         if empty || continue_row {
             let paragraph = &mut self.paragraphs[at.paragraph];
             paragraph.cells.push(cell);
             return Some(Position::new(at.paragraph, paragraph.cells.len()));
         }
-        let mut cells = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
-        let tail = cells.split_off(at.offset);
-        let mut replacement = Vec::new();
-        if !cells.is_empty() {
-            replacement.push(Paragraph { cells });
+        let paragraph = &mut self.paragraphs[at.paragraph];
+        let tail = paragraph.cells.split_off(at.offset);
+        let head = std::mem::take(&mut paragraph.cells);
+        let outer_joins = std::mem::take(&mut paragraph.auto_joins);
+        let head_nonempty = !head.is_empty();
+        let tail_nonempty = !tail.is_empty();
+        let mut replacement = Vec::with_capacity(3);
+        if head_nonempty {
+            replacement.push(Paragraph {
+                cells: head,
+                auto_joins: outer_joins.clone(),
+            });
         }
         let image_index = replacement.len();
-        replacement.push(Paragraph { cells: vec![cell] });
-        if !tail.is_empty() {
-            replacement.push(Paragraph { cells: tail });
+        replacement.push(Paragraph {
+            cells: vec![cell],
+            auto_joins: Vec::new(),
+        });
+        if tail_nonempty {
+            let mut auto_joins = outer_joins;
+            if head_nonempty {
+                auto_joins.push(id);
+            }
+            replacement.push(Paragraph {
+                cells: tail,
+                auto_joins,
+            });
         }
         self.paragraphs
             .splice(at.paragraph..=at.paragraph, replacement);
@@ -722,16 +754,33 @@ impl NoteDoc {
             self.paragraphs[at.paragraph].cells = cells;
             return Some(Position::new(at.paragraph, count));
         }
-        let mut head = std::mem::take(&mut self.paragraphs[at.paragraph].cells);
-        let tail = head.split_off(at.offset);
-        let mut replacement = Vec::new();
-        if !head.is_empty() {
-            replacement.push(Paragraph { cells: head });
+        let paragraph = &mut self.paragraphs[at.paragraph];
+        let tail = paragraph.cells.split_off(at.offset);
+        let head = std::mem::take(&mut paragraph.cells);
+        let outer_joins = std::mem::take(&mut paragraph.auto_joins);
+        let head_nonempty = !head.is_empty();
+        let tail_nonempty = !tail.is_empty();
+        let mut replacement = Vec::with_capacity(3);
+        if head_nonempty {
+            replacement.push(Paragraph {
+                cells: head,
+                auto_joins: outer_joins.clone(),
+            });
         }
         let media_index = replacement.len();
-        replacement.push(Paragraph { cells });
-        if !tail.is_empty() {
-            replacement.push(Paragraph { cells: tail });
+        replacement.push(Paragraph {
+            cells,
+            auto_joins: Vec::new(),
+        });
+        if tail_nonempty {
+            let mut auto_joins = outer_joins;
+            if head_nonempty {
+                auto_joins.push(id);
+            }
+            replacement.push(Paragraph {
+                cells: tail,
+                auto_joins,
+            });
         }
         self.paragraphs
             .splice(at.paragraph..=at.paragraph, replacement);
@@ -740,32 +789,49 @@ impl NoteDoc {
 
     pub fn remove_auto(&mut self, id: u64) -> Option<Position<usize>> {
         let earliest = self.paragraphs.iter().enumerate().find_map(|(paragraph, para)| {
-            para.cells
-                .iter()
-                .position(|cell| cell.auto_id() == Some(id))
-                .map(|offset| Position::new(paragraph, offset))
+            if let Some(offset) = para.cells.iter().position(|cell| cell.auto_id() == Some(id)) {
+                return Some(Position::new(paragraph, offset));
+            }
+            para.auto_joins
+                .contains(&id)
+                .then_some(Position::new(paragraph, 0))
         })?;
         self.snapshot();
-        let mut emptied = Vec::new();
-        for paragraph in &mut self.paragraphs {
+        let old = std::mem::take(&mut self.paragraphs);
+        let mut rebuilt: Vec<Paragraph> = Vec::with_capacity(old.len());
+        for mut paragraph in old {
             let had_auto = paragraph
                 .cells
                 .iter()
                 .any(|cell| cell.auto_id() == Some(id));
             if had_auto {
                 paragraph.cells.retain(|cell| cell.auto_id() != Some(id));
-                emptied.push(paragraph.cells.is_empty());
-            } else {
-                emptied.push(false);
             }
-        }
-        if self.paragraphs.len() > 1 {
-            for (index, &empty) in emptied.iter().enumerate().rev() {
-                if empty && self.paragraphs.len() > 1 {
-                    self.paragraphs.remove(index);
+            let tagged = paragraph.auto_joins.contains(&id);
+            if tagged {
+                paragraph.auto_joins.retain(|tag| *tag != id);
+            }
+            let empty = paragraph.cells.is_empty();
+            if (had_auto || tagged) && empty {
+                continue;
+            }
+            if tagged {
+                if let Some(prev) = rebuilt.last_mut() {
+                    prev.cells.extend(paragraph.cells);
+                    for tag in paragraph.auto_joins {
+                        if !prev.auto_joins.contains(&tag) {
+                            prev.auto_joins.push(tag);
+                        }
+                    }
+                    continue;
                 }
             }
+            rebuilt.push(paragraph);
         }
+        if rebuilt.is_empty() {
+            rebuilt.push(Paragraph::default());
+        }
+        self.paragraphs = rebuilt;
         Some(earliest)
     }
 
@@ -962,6 +1028,7 @@ impl Model for NoteDoc {
                     .iter()
                     .map(Cell::without_auto)
                     .collect(),
+                auto_joins: Vec::new(),
             });
         }
         Some(Fragment::new(out))
@@ -1040,6 +1107,7 @@ impl Model for NoteDoc {
                 }
                 let second = Paragraph {
                     cells: self.paragraphs[at.paragraph].cells.split_off(offset),
+                    auto_joins: Vec::new(),
                 };
                 self.paragraphs.insert(at.paragraph + 1, second);
                 Some(Position::new(at.paragraph + 1, 0))
@@ -1703,7 +1771,26 @@ mod tests {
         assert_eq!(doc.to_html(), "<p>旧</p><p>新内容</p><p>内容</p>");
         assert_eq!(pos, Position::new(1, 3));
         assert_eq!(doc.remove_auto(1), Some(Position::new(1, 0)));
-        assert_eq!(doc.to_html(), "<p>旧</p><p>内容</p>");
+        assert_eq!(doc.to_html(), "<p>旧内容</p>");
+
+        // 多行内容保留分段换行，剪切后连同空行一起移除并还原原段落
+        let mut doc = NoteDoc::from_html("<p>旧内容</p>");
+        let pos = doc
+            .insert_auto_text(1, "第一行\n第二行\n", &Position::new(0, 1))
+            .unwrap();
+        assert_eq!(
+            doc.to_html(),
+            "<p>旧</p><p>第一行</p><p>第二行</p><p></p><p>内容</p>"
+        );
+        assert_eq!(pos, Position::new(3, 0));
+        doc.remove_auto(1);
+        assert_eq!(doc.to_html(), "<p>旧内容</p>");
+
+        let mut doc = NoteDoc::empty();
+        doc.insert_auto_text(1, "\n", &Position::new(0, 0)).unwrap();
+        assert_eq!(doc.to_html(), "<p></p><p></p>");
+        doc.remove_auto(1);
+        assert_eq!(doc.to_html(), "<p></p>");
 
         let mut doc = NoteDoc::empty();
         let image = Media::Image {
@@ -1727,12 +1814,18 @@ mod tests {
         assert_eq!(doc.to_html(), "<p></p>");
 
         let mut doc = NoteDoc::from_html("<p>旧内容</p>");
-        let pos = doc.insert_auto_image(1, image, &Position::new(0, 3)).unwrap();
+        let pos = doc.insert_auto_image(1, image.clone(), &Position::new(0, 3)).unwrap();
         assert_eq!(
             doc.to_html(),
             "<p>旧内容</p><p><img src=\"attachment://0123456789abcdef\"></p>"
         );
         assert_eq!(pos, Position::new(1, 1));
+        doc.remove_auto(1);
+        assert_eq!(doc.to_html(), "<p>旧内容</p>");
+        let mid = doc.insert_auto_image(1, image, &Position::new(0, 1)).unwrap();
+        assert_eq!(mid, Position::new(1, 1));
+        doc.remove_auto(1);
+        assert_eq!(doc.to_html(), "<p>旧内容</p>");
     }
 
     #[test]
