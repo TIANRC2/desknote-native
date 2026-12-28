@@ -2532,7 +2532,7 @@ impl DesknoteApp {
                 memory.request_focus(Id::unique(("note-editor", self.instance_id)))
             });
         }
-        let selection = self.editor.selection().cloned();
+        let selection = self.editor.painted_selection(ui.ctx()).cloned();
         // 空行没有字形，选区宽度为 0；补一小段选中底色，让换行被选中时可见。
         if blank
             && self.editor.has_focus(ui.ctx())
@@ -7399,6 +7399,124 @@ mod tests {
         app.commit_title();
         assert_eq!(app.title, "新名字");
         assert!(!app.dirty);
+    }
+
+    #[test]
+    fn cross_paragraph_drag_selection_has_no_stale_highlight() {
+        let ctx = egui::Context::default();
+        let mut app = DesknoteApp::new_window(&ctx, None, false);
+        app.doc = NoteDoc::from_html(
+            "<p>first paragraph text</p><p>second paragraph text</p><p>third paragraph text</p>",
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let texts = [
+            "first paragraph text",
+            "second paragraph text",
+            "third paragraph text",
+        ];
+        let mut base: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut t = 0.0;
+        let mut run = |app: &mut DesknoteApp, events: Vec<Event>| {
+            t += 0.016;
+            // Painting uses the selection frozen at the start of the frame;
+            // pointer updates made while paragraphs paint show on the next one.
+            let sel = app.editor.selection().cloned();
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_window(ui));
+            for (index, text) in texts.iter().enumerate() {
+                let galley = out
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::Text(shape) if shape.galley.job.text == *text => {
+                            Some(shape.galley.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no text shape for {text}"));
+                let lens: Vec<usize> = galley
+                    .rows
+                    .iter()
+                    .map(|row| row.row.visuals.mesh.indices.len())
+                    .collect();
+                let expected = {
+                    let sel = sel.as_ref();
+                    match sel {
+                        Some(selection) if !selection.is_caret() => {
+                            let a = (selection.anchor.paragraph, selection.anchor.offset);
+                            let f = (selection.focus.paragraph, selection.focus.offset);
+                            let len = text.chars().count();
+                            if a.0 == index && f.0 == index {
+                                a.1 != f.1
+                            } else if a.0 == index {
+                                if a.0 < f.0 { a.1 < len } else { a.1 > 0 }
+                            } else if f.0 == index {
+                                if a.0 < f.0 { f.1 > 0 } else { f.1 < len }
+                            } else {
+                                index > a.0.min(f.0) && index < a.0.max(f.0)
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                match base.get(*text) {
+                    Some(base_lens) => {
+                        let painted = lens
+                            .iter()
+                            .zip(base_lens)
+                            .any(|(now, base)| now > base);
+                        assert_eq!(
+                            painted, expected,
+                            "frame {t} paragraph {index} sel={sel:?} lens={lens:?} base={base_lens:?}"
+                        );
+                    }
+                    None => {
+                        assert!(!expected);
+                        base.insert((*text).to_string(), lens);
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let p0 = app.layout[0].origin + egui::vec2(20.0, 10.0);
+        let p1 = app.layout[1].origin + egui::vec2(30.0, 10.0);
+        let p2 = app.layout[2].origin + egui::vec2(40.0, 10.0);
+        let mods = Modifiers::default();
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: mods,
+        };
+        // 向下拖选：跨入第二段的那一帧，第三段不能出现整段误高亮
+        run(&mut app, vec![Event::PointerMoved(p0)]);
+        run(&mut app, vec![Event::PointerMoved(p0), button(p0, true)]);
+        run(&mut app, vec![Event::PointerMoved(p0 + egui::vec2(60.0, 0.0))]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![Event::PointerMoved(p0 + egui::vec2(60.0, 20.0))]);
+        run(&mut app, vec![Event::PointerMoved(p1)]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![Event::PointerMoved(p1 + egui::vec2(30.0, 0.0))]);
+        run(&mut app, vec![Event::PointerMoved(p2)]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![Event::PointerMoved(p2 + egui::vec2(50.0, 0.0)), button(p2, false)]);
+        run(&mut app, vec![]);
+        // 向上拖选同样不能污染选区外的段落
+        let p2b = app.layout[2].origin + egui::vec2(150.0, 10.0);
+        run(&mut app, vec![Event::PointerMoved(p2b)]);
+        run(&mut app, vec![Event::PointerMoved(p2b), button(p2b, true)]);
+        run(&mut app, vec![Event::PointerMoved(p1 + egui::vec2(150.0, 10.0))]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![Event::PointerMoved(p0 + egui::vec2(100.0, 10.0))]);
+        run(&mut app, vec![Event::PointerMoved(p0 + egui::vec2(100.0, 10.0)), button(p0, false)]);
+        run(&mut app, vec![]);
     }
 
     #[test]

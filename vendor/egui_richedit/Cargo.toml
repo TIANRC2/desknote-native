@@ -1,0 +1,16 @@
+[package]
+name = "egui_richedit"
+version = "0.18.1"
+edition = "2024"
+rust-version = "1.95"
+authors = ["David M. Anderson"]
+description = "Rich-text editing for egui over paragraphs the application lays out itself: caret, selection and typing on styled galleys"
+license = "MIT"
+repository = "https://github.com/excelano/odox"
+
+[lib]
+name = "egui_richedit"
+path = "src/lib.rs"
+
+[dependencies]
+egui = { version = "0.37", default-features = false }

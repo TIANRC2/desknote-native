@@ -632,8 +632,6 @@ dependencies = [
 [[package]]
 name = "egui_richedit"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "961a8b571266e1f81ce59ee91056090e5f7d04b82261961b0b7e961e22706990"
 dependencies = [
  "egui",
 ]
