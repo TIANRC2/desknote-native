@@ -5805,9 +5805,9 @@ impl NativeApp {
                         _ => false,
                     };
                     crate::hud::status(if removed {
-                        "已清除自动添加内容"
+                        "已撤回最近一次自动添加"
                     } else {
-                        "已清除"
+                        "没有可撤回的自动添加"
                     });
                     ctx.request_repaint();
                 }
